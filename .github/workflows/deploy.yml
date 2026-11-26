@@ -18,8 +18,10 @@ concurrency:
 
 jobs:
   # ---------------- Linux（推荐） ----------------
+  # 开关：仓库 Settings → Variables 里设 DEPLOY_ENABLED=true 才会真正连服务器。
+  # 没配 Secrets 之前保持关闭，避免每次 push 都留一个红色的失败记录。
   deploy-linux:
-    if: vars.DEPLOY_TARGET != 'windows'
+    if: vars.DEPLOY_ENABLED == 'true' && vars.DEPLOY_TARGET != 'windows'
     runs-on: ubuntu-latest
     environment: production
     steps:
@@ -65,7 +67,7 @@ jobs:
 
   # ---------------- Windows（NSSM） ----------------
   deploy-windows:
-    if: vars.DEPLOY_TARGET == 'windows'
+    if: vars.DEPLOY_ENABLED == 'true' && vars.DEPLOY_TARGET == 'windows'
     runs-on: ubuntu-latest
     environment: production
     steps:

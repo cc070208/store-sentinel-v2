@@ -30,8 +30,12 @@ deploy/
 # Linux
 sudo useradd -r -m -s /bin/bash sentinel
 sudo mkdir -p /opt/sentinel-v2 && sudo chown sentinel:sentinel /opt/sentinel-v2
-sudo -u sentinel git clone git@github.com:你的账号/你的仓库.git /opt/sentinel-v2
+sudo -u sentinel git clone https://github.com/cc070208/store-sentinel-v2.git /opt/sentinel-v2
 ```
+
+> 仓库是私有的，服务器上克隆时用 **Deploy Key**（只读）或带 `repo` 权限的 Token。
+> 用 Token 的写法：`git clone https://<用户名>:<TOKEN>@github.com/cc070208/store-sentinel-v2.git`
+> —— Token 会落在 `.git/config` 里，克隆完记得 `git remote set-url origin https://github.com/...` 洗掉。
 
 > Windows：目录用 `C:\sentinel-v2`，服务用 NSSM 跑，见模块 1。
 
@@ -268,6 +272,10 @@ cat ~/.ssh/gha_deploy
 | Secret | `DEPLOY_PATH` | `/opt/sentinel-v2` 或 `C:\sentinel-v2` |
 | Secret | `APP_HOSTNAME` | `app.你的域名.com` |
 | Variable | `DEPLOY_TARGET` | `linux` 或 `windows` |
+| Variable | `DEPLOY_ENABLED` | 先留空；服务器配好后再设成 `true` |
+
+> `DEPLOY_ENABLED` 是总开关。没配好 Secrets 之前保持为空，push 不会触发部署，
+> 也就不会每次都留一条红色的失败记录；服务器就绪后改成 `true` 即生效。
 
 ### 4.3 让部署账号只能重启这两个服务
 
