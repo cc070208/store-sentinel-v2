@@ -1,0 +1,48 @@
+# ---------- 运行时数据：绝对不能进仓库 ----------
+# 一旦 data/sentinel.db 被 git 跟踪，服务器上 `git reset --hard` 会把
+# 生产数据整库回滚到某次提交的版本 —— 这是"推代码即更新"最典型的事故。
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/*.csv
+!data/.gitkeep
+
+# 上传与备份
+uploads/
+*.bak
+*.bak_*
+
+# ---------- 日志 ----------
+logs/
+*.log
+启动日志.txt
+启动日志*.txt
+
+# ---------- 密钥与本地配置 ----------
+.env
+.env.local
+llm_config.json
+!llm_config.example.json
+
+# ---------- Python ----------
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+
+# ---------- 编辑器 / 系统 ----------
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+
+# ---------- 临时脚本 ----------
+_patch*.py
+_fix*.py
+_mk*.py
+_crlf*.py
+_dryrun.bat
+_probe*.bat

@@ -1,0 +1,20 @@
+# logrotate：切分 sentinel 日志，避免长期运行把磁盘写满
+# 安装：
+#   sudo cp deploy/linux/logrotate-sentinel /etc/logrotate.d/sentinel
+#   sudo logrotate -d /etc/logrotate.d/sentinel     # 先演练，看输出对不对
+
+/opt/sentinel-v2/logs/*.log {
+    daily
+    rotate 14
+    size 20M
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+    su sentinel sentinel
+}
+
+# copytruncate：systemd 是直接往文件里 append 的，不重开文件描述符；
+# 用 create 方式旋转会让进程继续写老 inode，日志"看起来没更新"。
+# copytruncate 先拷贝再清空原文件，代价是切换瞬间可能丢几行。

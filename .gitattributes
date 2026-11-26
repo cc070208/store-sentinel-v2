@@ -1,0 +1,20 @@
+# 换行符按文件类型钉死，避免"Windows 提交、Linux 部署"时脚本带 \r 跑不起来
+# 症状：/bin/bash^M: bad interpreter 或 $'\r': command not found
+* text=auto eol=lf
+
+# Windows 脚本必须 CRLF
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Linux 侧必须是 LF（有 deploy/linux/* 但保持显式，防止被上面的规则带偏）
+*.sh text eol=lf
+*.service text eol=lf
+deploy/linux/* text eol=lf
+deploy/cloudflared/* text eol=lf
+
+# 二进制
+*.db binary
+*.png binary
+*.jpg binary
+*.zip binary

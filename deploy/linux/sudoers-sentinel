@@ -1,0 +1,14 @@
+# 只允许部署账号重启这两个服务，不给它完整的 sudo
+# 安装：
+#   sudo visudo -f /etc/sudoers.d/sentinel-deploy
+#   （把下面的内容写进去，用户名按实际改）
+#
+# 为什么需要：GitHub Actions 用 deploy 用户 SSH 进来执行 restart.sh，
+# 脚本里要 systemctl restart。如果给 NOPASSWD: ALL，等于把 root 交出去。
+
+deploy ALL=(root) NOPASSWD: /bin/systemctl restart sentinel-api, \
+                            /bin/systemctl restart sentinel-web, \
+                            /bin/systemctl status sentinel-api, \
+                            /bin/systemctl status sentinel-web
+
+# 校验语法： sudo visudo -c -f /etc/sudoers.d/sentinel-deploy

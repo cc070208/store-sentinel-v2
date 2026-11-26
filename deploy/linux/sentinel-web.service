@@ -1,0 +1,42 @@
+[Unit]
+Description=Sentinel Web (Streamlit :8501)
+Documentation=https://YOUR_APP_HOSTNAME
+After=network-online.target sentinel-api.service
+Wants=network-online.target sentinel-api.service
+StartLimitIntervalSec=3600
+StartLimitBurst=20
+
+[Service]
+Type=simple
+User=sentinel
+Group=sentinel
+WorkingDirectory=/opt/sentinel-v2
+EnvironmentFile=-/opt/sentinel-v2/.env
+# Streamlit 进程是"客户端"，它调后端走本机 127.0.0.1（不走公网域名）：
+# 少一次 TLS 往返，也不受 Cloudflare 抖动影响。
+Environment=API_BASE=http://127.0.0.1:8000
+Environment=PYTHONUNBUFFERED=1
+Environment=STREAMLIT_BROWSER_GATHER_USAGE_STATS=false
+
+ExecStart=/opt/sentinel-v2/.venv/bin/python -m streamlit run frontend/app.py \
+    --server.address 127.0.0.1 --server.port 8501 \
+    --server.headless true --browser.gatherUsageStats false
+
+Restart=always
+RestartSec=3
+
+KillSignal=SIGINT
+TimeoutStopSec=20
+
+StandardOutput=append:/opt/sentinel-v2/logs/web.log
+StandardError=append:/opt/sentinel-v2/logs/web.log
+SyslogIdentifier=sentinel-web
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/opt/sentinel-v2/data /opt/sentinel-v2/logs
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,56 @@
+# 生产环境 Streamlit 配置
+# 部署位置：<项目根>/.streamlit/config.toml （在服务器上复制过去）
+#   mkdir -p .streamlit && cp deploy/streamlit/config.toml .streamlit/config.toml
+
+[server]
+# 只监听本机：外部一律经 Cloudflare Tunnel 进来，不让 8501 直接暴露
+address = "127.0.0.1"
+port = 8501
+headless = true
+
+# —— 反向代理必需的两项 ——
+# enableCORS=false：代理后 Origin 是公网域名、Host 是 localhost，Streamlit 自带的
+#   跨域校验会误判并掐断 WebSocket（表现为"页面能开，但一点就转圈/掉连接"）。
+# enableXsrfProtection=false：代理不转发 Streamlit 的 XSRF cookie 时，任何写操作
+#   都会被 403 拒绝。
+#
+# ⚠️ 这两项等于把防护交给了前面的代理层。前提是：
+#   ① 服务只监听 127.0.0.1（上面已设）；② 公网入口必须挂 Cloudflare Access
+#   （邮箱/OTP 登录）或至少 IP 白名单。否则任何人拿到域名就能直接调接口。
+enableCORS = false
+enableXsrfProtection = false
+
+# 生产不需要热重载：dev 模式下每次改文件都重新加载，还会占 CPU
+fileWatcherType = "none"
+
+# 上传 CSV 的上限（MB）。dim 表不大，50 够用；太大容易被拿来打内存
+maxUploadSize = 50
+
+# 会话空闲多久回收。10 人规模、每人一个长连接，30 分钟够
+# （单位秒，这里 30 分钟）
+# maxSessionLifetime = 1800
+
+[browser]
+# 不再向 Streamlit 官方上报使用统计
+gatherUsageStats = false
+# WebSocket 回连地址。默认留空即可：Streamlit 会用请求里的 Host（Cloudflare 转发过来
+# 就是公网域名），隧道场景下就是对的。
+# 只有一种情况需要显式指定——代理把 Host 改写成了 localhost，
+# 此时前端会拿 localhost 去连 ws 而失败，那就填下面两行：
+# serverAddress = "app.example.com"
+# serverPort = 443
+#
+# ⚠️ 反过来也成立：本机开发时若把 serverAddress 写成公网域名，页面会连不上。
+#    所以这行只在服务器上按需打开。
+
+[client]
+# 生产环境不在页面上抛 Python 堆栈（细节都在 logs/web.log 里）
+showErrorDetails = false
+# 隐藏右上角 "Deploy / 三点菜单"，避免误点
+toolbarMode = "minimal"
+
+[logger]
+level = "info"
+
+[theme]
+base = "light"

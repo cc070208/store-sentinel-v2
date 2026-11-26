@@ -1,0 +1,46 @@
+[Unit]
+Description=Sentinel API (FastAPI :8000)
+Documentation=http://127.0.0.1:8000/docs
+After=network-online.target
+Wants=network-online.target
+# 1 小时内重启超过 20 次就停下，避免"崩了又起"刷满磁盘
+# （这两项属于 [Unit] 段；写进 [Service] 会被新版 systemd 忽略）
+StartLimitIntervalSec=3600
+StartLimitBurst=20
+
+[Service]
+Type=simple
+User=sentinel
+Group=sentinel
+WorkingDirectory=/opt/sentinel-v2
+# .env 里的 KEY=VALUE 会被 systemd 一并注入；文件不存在也不报错（前缀 -）
+EnvironmentFile=-/opt/sentinel-v2/.env
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+
+# 单 worker：SQLite 是单写者，多 worker 只会排队抢锁；
+# 而且 detect_anomalies 有 lru_cache，多进程会让缓存各存一份、行为不一致。
+ExecStart=/opt/sentinel-v2/.venv/bin/python -m uvicorn backend.main:app \
+    --host 127.0.0.1 --port 8000 --workers 1 --proxy-headers
+
+# 崩溃自动重启：always = 无论正常退出还是异常退出都拉起
+Restart=always
+RestartSec=3
+
+KillSignal=SIGINT
+TimeoutStopSec=20
+
+# 日志：追加写入，用 logrotate 切割（见 deploy/linux/logrotate-sentinel）
+StandardOutput=append:/opt/sentinel-v2/logs/api.log
+StandardError=append:/opt/sentinel-v2/logs/api.log
+SyslogIdentifier=sentinel-api
+
+# 最小权限：只允许写 data 和 logs，其余只读
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/opt/sentinel-v2/data /opt/sentinel-v2/logs
+
+[Install]
+WantedBy=multi-user.target

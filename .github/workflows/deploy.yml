@@ -1,0 +1,83 @@
+name: Deploy to production
+
+# 推 main 即上线：拉代码 -> （依赖变了才装）-> 重启服务 -> 健康检查
+on:
+  push:
+    branches: [main]
+    # 只改文档不必重启服务
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "logs/**"
+  workflow_dispatch:        # 也支持在 Actions 页面手动点一次
+
+# 同一时间只跑一个部署，避免两次 push 交叉重启
+concurrency:
+  group: deploy-prod
+  cancel-in-progress: false
+
+jobs:
+  # ---------------- Linux（推荐） ----------------
+  deploy-linux:
+    if: vars.DEPLOY_TARGET != 'windows'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: SSH 拉代码并重启服务
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          port: ${{ secrets.DEPLOY_PORT || 22 }}
+          script_stop: true          # 任何一步失败立刻中止，不继续重启
+          command_timeout: 10m
+          script: |
+            set -euo pipefail
+            cd "${{ secrets.DEPLOY_PATH }}"
+
+            echo "== 拉取代码 =="
+            git fetch --prune origin
+            BEFORE=$(git rev-parse HEAD)
+            git reset --hard origin/main
+            AFTER=$(git rev-parse HEAD)
+            echo "$BEFORE -> $AFTER"
+
+            # 依赖清单变了才装，否则每次部署都跑 pip 很慢
+            if ! git diff --quiet "$BEFORE" "$AFTER" -- requirements.txt; then
+              echo "== requirements.txt 有变化，更新依赖 =="
+              .venv/bin/pip install -q -r requirements.txt
+            fi
+
+            # 数据库结构或种子数据变了才迁移（脚本本身是幂等的，可选）
+            if ! git diff --quiet "$BEFORE" "$AFTER" -- shared/ migrate_business.py; then
+              echo "== 表结构相关文件有变化，执行迁移（幂等） =="
+              .venv/bin/python migrate_business.py || echo "迁移跳过（不影响启动）"
+            fi
+
+            echo "== 重启服务 =="
+            bash deploy/linux/restart.sh
+
+      - name: 外部可达性检查
+        run: |
+          echo "本机检查已完成；公网可用性建议在 Cloudflare 侧看 Analytics"
+          echo "如需从外部探活，可在这里 curl https://${{ secrets.APP_HOSTNAME }}/_stcore/health"
+
+  # ---------------- Windows（NSSM） ----------------
+  deploy-windows:
+    if: vars.DEPLOY_TARGET == 'windows'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: SSH 触发 PowerShell 部署脚本
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          port: ${{ secrets.DEPLOY_PORT || 22 }}
+          script_stop: true
+          command_timeout: 10m
+          # Windows 的默认 shell 是 cmd，所以显式调 powershell
+          script: |
+            powershell -NoProfile -ExecutionPolicy Bypass -File "C:\sentinel-v2\deploy\windows\deploy.ps1"

@@ -1,0 +1,39 @@
+# Cloudflare Named Tunnel 配置模板
+# 部署位置：
+#   Windows: C:\Users\<你>\.cloudflared\config.yml
+#   Linux  : /etc/cloudflared/config.yml
+#
+# 把下面两处 REPLACE_ 换成真实值：
+#   cloudflared tunnel list   # 查 TUNNEL ID
+#   凭据文件名形如 <TUNNEL_ID>.json
+
+tunnel: REPLACE_WITH_TUNNEL_ID
+credentials-file: C:\Users\REPLACE_ME\.cloudflared\REPLACE_WITH_TUNNEL_ID.json
+# Linux 下改成： credentials-file: /etc/cloudflared/REPLACE_WITH_TUNNEL_ID.json
+
+# 隧道自身的日志（排查 502 / websocket 断连时看这个）
+loglevel: info
+logfile: C:\Users\REPLACE_ME\.cloudflared\cloudflared.log
+# Linux: logfile: /var/log/cloudflared.log
+
+# 所有入口都在 ingress 里按顺序匹配，最后一条必须是兜底
+ingress:
+  # ① 前端页面
+  - hostname: app.你的域名.com
+    service: http://127.0.0.1:8501
+    originRequest:
+      connectTimeout: 30s
+      # Streamlit 是长连接 + 服务器推送，不能被缓冲
+      disableChunkedEncoding: false
+      # 若遇到 "WebSocket 101 后立即断开"，把下面两行取消注释：
+      # httpHostHeader: 127.0.0.1:8501
+      # noTLSVerify: true
+
+  # ② 后端接口（主要给运维/调试用；页面本身是服务端调后端，不经过这里）
+  - hostname: api.你的域名.com
+    service: http://127.0.0.1:8000
+    originRequest:
+      connectTimeout: 15s
+
+  # ③ 兜底：其余域名一律 404，避免被当成开放代理
+  - service: http_status:404

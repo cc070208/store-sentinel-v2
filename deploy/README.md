@@ -1,0 +1,359 @@
+# 生产部署手册（Streamlit + FastAPI + SQLite）
+
+四件事：**服务守护 → 反向代理适配 → 隧道穿透 → 推代码即更新**。
+
+所有配置文件都在本目录，服务器上直接拷用。
+
+```
+deploy/
+├── linux/
+│   ├── sentinel-api.service        systemd 单元（FastAPI :8000）
+│   ├── sentinel-web.service        systemd 单元（Streamlit :8501）
+│   ├── restart.sh                  重启 + 健康检查（Actions 调用）
+│   ├── logrotate-sentinel          日志切割
+│   └── sudoers-sentinel            只允许重启这两个服务的 sudo 规则
+├── windows/
+│   ├── install-services.ps1        NSSM 注册两个服务
+│   ├── restart-services.ps1        重启 + 健康检查
+│   └── deploy.ps1                  git 拉取 + 重启（Actions 调用）
+├── streamlit/config.toml           生产版 Streamlit 配置
+└── cloudflared/config.yml          Named Tunnel 配置模板
+```
+
+---
+
+## 0. 首次部署（每台机器只做一次）
+
+### 0.1 目录与账号
+
+```bash
+# Linux
+sudo useradd -r -m -s /bin/bash sentinel
+sudo mkdir -p /opt/sentinel-v2 && sudo chown sentinel:sentinel /opt/sentinel-v2
+sudo -u sentinel git clone git@github.com:你的账号/你的仓库.git /opt/sentinel-v2
+```
+
+> Windows：目录用 `C:\sentinel-v2`，服务用 NSSM 跑，见模块 1。
+
+### 0.2 依赖与配置
+
+```bash
+cd /opt/sentinel-v2
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+
+mkdir -p logs data
+cp .env.example .env
+vi .env
+```
+
+生产 `.env`：
+
+```ini
+DATABASE_URL=sqlite:///./data/sentinel.db
+API_BASE=http://127.0.0.1:8000
+ALLOWED_ORIGINS=https://app.你的域名.com,https://api.你的域名.com
+DEMO_EMAIL=hq@local
+SENTINEL_LLM_KEY=            # 留空则走规则引擎；填了归因才调模型
+SENTINEL_FEISHU_WEBHOOK=
+```
+
+### 0.3 初始化数据库（只做一次）
+
+数据库**不进 git**（`.gitignore` 已排除 `data/*.db`），否则每次部署 `git reset --hard` 都会把生产数据回滚掉。
+
+```bash
+# 从你本地机器推一份初始库上去
+scp data/sentinel.db deploy@服务器:/opt/sentinel-v2/data/
+```
+
+之后数据只由页面/接口写入，部署不再碰它。建议再加一条每日备份 cron：
+
+```bash
+# crontab -e（用 sentinel 用户）
+0 2 * * * sqlite3 /opt/sentinel-v2/data/sentinel.db ".backup '/opt/sentinel-v2/data/backup-$(date +\%F).db'" && find /opt/sentinel-v2/data -name 'backup-*.db' -mtime +14 -delete
+```
+
+---
+
+## 模块 1：服务守护与日志
+
+### Linux（systemd）
+
+```bash
+sudo cp deploy/linux/sentinel-api.service /etc/systemd/system/
+sudo cp deploy/linux/sentinel-web.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now sentinel-api sentinel-web
+
+# 看状态与日志
+systemctl status sentinel-api --no-pager
+journalctl -u sentinel-api -n 50 --no-pager
+tail -f /opt/sentinel-v2/logs/api.log
+```
+
+已内置：`Restart=always` + `RestartSec=3`（崩溃 3 秒后拉起）、`WantedBy=multi-user.target`（开机自启）、
+`StartLimitBurst=20`（1 小时崩 20 次就停手，避免疯狂重启刷盘）、stdout/stderr 追加到 `logs/api.log`、`logs/web.log`。
+
+日志切割：
+
+```bash
+sudo cp deploy/linux/logrotate-sentinel /etc/logrotate.d/sentinel
+sudo logrotate -d /etc/logrotate.d/sentinel     # 演练，确认路径无误
+```
+
+验证崩溃自动重启（这条一定要做）：
+
+```bash
+sudo pkill -9 -f "uvicorn backend.main" ; sleep 5 ; systemctl is-active sentinel-api   # 应输出 active
+```
+
+### Windows（NSSM）
+
+```powershell
+# 1) 装 NSSM（任选其一）
+choco install nssm -y
+# 或下载 https://nssm.cc/download ，把 win64\nssm.exe 放进 PATH
+
+# 2) 管理员 PowerShell 执行
+Set-ExecutionPolicy -Scope Process Bypass -Force
+cd C:\sentinel-v2
+.\deploy\windows\install-services.ps1
+```
+
+脚本做的事：用项目 `.venv` 的 python 注册 `SentinelAPI` / `SentinelWeb` 两个服务，设
+`SERVICE_AUTO_START`、`AppExit Default Restart`（崩溃重启）、`AppRestartDelay 3000`、
+`DependOnService SentinelAPI`（先起后端）、日志重定向到 `logs\api.log` / `logs\web.log` 并按 20MB 轮转。
+
+```powershell
+Get-Service SentinelAPI, SentinelWeb
+nssm restart SentinelAPI
+Get-Content .\logs\api.log -Tail 50 -Wait
+
+# 卸载
+.\deploy\windows\install-services.ps1 -Uninstall
+```
+
+---
+
+## 模块 2：Streamlit 适配反向代理
+
+```bash
+mkdir -p .streamlit
+cp deploy/streamlit/config.toml .streamlit/config.toml
+# 改一处：把 serverAddress 改成你的前端域名
+vi .streamlit/config.toml
+```
+
+关键两行与其代价：
+
+| 配置 | 为什么必须关 | 关掉之后靠什么补 |
+|---|---|---|
+| `enableCORS = false` | 代理后 Origin 是公网域名、Host 是 localhost，自带的跨域校验会误判，**WebSocket 连上就断**（表现：页面能开，一跳转就转圈） | 服务只监听 `127.0.0.1`，公网只能走隧道；入口加 Cloudflare Access |
+| `enableXsrfProtection = false` | 代理不透传 Streamlit 的 XSRF cookie，所有写操作 403 | 同上 |
+
+其他生产项：`fileWatcherType = "none"`（不热重载）、`showErrorDetails = false`（不把 Python 堆栈抛给用户）、
+`toolbarMode = "minimal"`（隐藏右上角菜单）、`[browser] serverAddress/serverPort` 指到公网域名与 443。
+
+改完必须重启前端才生效：
+
+```bash
+sudo systemctl restart sentinel-web
+```
+
+---
+
+## 模块 3：Cloudflare Tunnel
+
+### 3.1 安装
+
+```bash
+# Linux (Debian/Ubuntu)
+curl -L -o cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
+sudo dpkg -i cloudflared.deb
+```
+
+```powershell
+# Windows
+winget install --id Cloudflare.cloudflared
+```
+
+### 3.2 登录并创建 Named Tunnel
+
+```bash
+cloudflared tunnel login                       # 浏览器里选你的域名并授权
+cloudflared tunnel create sentinel-v2          # 生成 <TUNNEL_ID>.json 凭据
+cloudflared tunnel list                        # 记下 TUNNEL ID
+```
+
+### 3.3 绑定域名（DNS 由 Cloudflare 自动建 CNAME）
+
+```bash
+cloudflared tunnel route dns sentinel-v2 app.你的域名.com
+cloudflared tunnel route dns sentinel-v2 api.你的域名.com
+```
+
+### 3.4 写配置
+
+```bash
+# Linux
+sudo mkdir -p /etc/cloudflared
+sudo cp deploy/cloudflared/config.yml /etc/cloudflared/config.yml
+sudo cp ~/.cloudflared/<TUNNEL_ID>.json /etc/cloudflared/
+sudo vi /etc/cloudflared/config.yml            # 换 TUNNEL ID、凭据路径、域名、logfile
+
+# Windows
+copy deploy\cloudflared\config.yml %USERPROFILE%\.cloudflared\config.yml
+notepad %USERPROFILE%\.cloudflared\config.yml
+```
+
+`config.yml` 核心（完整版见文件）：
+
+```yaml
+tunnel: <TUNNEL_ID>
+credentials-file: /etc/cloudflared/<TUNNEL_ID>.json
+
+ingress:
+  - hostname: app.你的域名.com
+    service: http://127.0.0.1:8501
+    originRequest:
+      connectTimeout: 30s
+  - hostname: api.你的域名.com
+    service: http://127.0.0.1:8000
+  - service: http_status:404
+```
+
+### 3.5 先手动跑通，再装成服务
+
+```bash
+cloudflared tunnel run sentinel-v2            # 前台跑，看输出有无 404/502
+curl -I https://app.你的域名.com               # 另开一个终端验
+```
+
+```bash
+# 装成开机自启服务
+sudo cloudflared service install
+sudo systemctl enable --now cloudflared
+sudo systemctl status cloudflared --no-pager
+
+# Windows（管理员）
+cloudflared service install
+Get-Service cloudflared
+```
+
+---
+
+## 模块 4：GitHub Actions 推代码即更新
+
+### 4.1 生成部署专用 SSH 密钥
+
+```bash
+ssh-keygen -t ed25519 -C "gha-deploy" -f ~/.ssh/gha_deploy -N ""
+# 公钥放到服务器
+ssh-copy-id -i ~/.ssh/gha_deploy.pub deploy@服务器
+# 私钥内容粘到 GitHub Secrets（下一步）
+cat ~/.ssh/gha_deploy
+```
+
+### 4.2 GitHub 仓库配置
+
+`Settings → Secrets and variables → Actions`
+
+| 类型 | 名称 | 值 |
+|---|---|---|
+| Secret | `DEPLOY_HOST` | 服务器 IP / 域名 |
+| Secret | `DEPLOY_USER` | `deploy` |
+| Secret | `DEPLOY_SSH_KEY` | 上面那份**私钥**全文 |
+| Secret | `DEPLOY_PORT` | 22（非默认端口才要） |
+| Secret | `DEPLOY_PATH` | `/opt/sentinel-v2` 或 `C:\sentinel-v2` |
+| Secret | `APP_HOSTNAME` | `app.你的域名.com` |
+| Variable | `DEPLOY_TARGET` | `linux` 或 `windows` |
+
+### 4.3 让部署账号只能重启这两个服务
+
+```bash
+sudo visudo -f /etc/sudoers.d/sentinel-deploy
+# 内容见 deploy/linux/sudoers-sentinel，只授权 restart/status 这两条
+sudo visudo -c -f /etc/sudoers.d/sentinel-deploy
+```
+
+### 4.4 工作流
+
+`.github/workflows/deploy.yml` 已就位，流程：
+
+```
+push main → SSH 登录 → git fetch + reset --hard origin/main
+         → requirements.txt 变了才 pip install
+         → shared/ 或 migrate_business.py 变了才跑迁移（幂等）
+         → bash deploy/linux/restart.sh
+         → 轮询 /health 与 /_stcore/health，任一超时则整个 Action 失败
+```
+
+Windows 目标把仓库变量 `DEPLOY_TARGET` 设成 `windows`，会改走
+`deploy\windows\deploy.ps1`（同样的拉取 + 重启 + 健康检查）。
+
+推一次就能验：
+
+```bash
+git add . && git commit -m "chore: deploy config" && git push origin main
+# GitHub → Actions 里看 "Deploy to production" 是否绿
+```
+
+---
+
+## 五、上线验收清单
+
+| # | 检查 | 命令 / 期望 |
+|---|---|---|
+| 1 | 服务常驻 | `systemctl is-enabled sentinel-api sentinel-web` → `enabled` |
+| 2 | 崩溃自愈 | `pkill -9 -f uvicorn` 后 5 秒 `systemctl is-active` → `active` |
+| 3 | 后端起得来 | `curl -s localhost:8000/health` → `{"status":"ok",...}` |
+| 4 | 前端起得来 | `curl -s localhost:8501/_stcore/health` → `ok` |
+| 5 | 日志在写 | `tail -f logs/api.log`，访问一次页面有记录 |
+| 6 | 隧道通 | `curl -I https://app.你的域名.com` → 200 |
+| 7 | **WebSocket 不断** | 浏览器打开页面，连点 3 个页签、展开异常详情，观察是否转圈/掉线 |
+| 8 | 推代码即更新 | push 一次 → Actions 绿 → 页面里看到新文案 |
+| 9 | 重启不丢数据 | 重启后在页面上能看到刚才的处置记录 |
+| 10 | 备份可恢复 | `ls data/backup-*.db` 有当日文件 |
+
+---
+
+## 六、必须知道的安全前提
+
+这套部署把 **CORS 与 XSRF 防护关掉了**，取而代之的安全边界必须是：
+
+1. **服务只监听 127.0.0.1**（配置里已设），公网只能经隧道进来；
+2. **两个域名都挂 Cloudflare Access**：
+
+```
+Zero Trust → Access → Applications → Add
+  · app.你的域名.com  → Policy: Allow, Emails = 团队邮箱列表
+  · api.你的域名.com  → 同一策略（或只允许固定 IP）
+```
+
+3. 后端目前的身份取自请求头 `X-User-Email`，**这是前端可伪造的**。在挂上 Access 之前，
+   它只适合内网/演示；挂了 Access 之后建议改成信任
+   `Cf-Access-Authenticated-User-Email`（Cloudflare 注入、外部无法伪造），
+   这段改动约 20 行，需要时我可以直接做。
+
+一句话：**不挂 Access 就上线，等于把后台公开在公网上。**
+
+---
+
+## 七、回滚
+
+```bash
+cd /opt/sentinel-v2
+git log --oneline -5
+git reset --hard <上一个正常的 SHA>
+bash deploy/linux/restart.sh
+```
+
+数据库回滚另算：从 `data/backup-*.db` 拷回（先停服务）。
+
+```bash
+sudo systemctl stop sentinel-web sentinel-api
+cp data/backup-2026-11-26.db data/sentinel.db
+rm -f data/sentinel.db-wal data/sentinel.db-shm
+sudo systemctl start sentinel-api sentinel-web
+```
