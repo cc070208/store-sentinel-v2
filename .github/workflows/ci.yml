@@ -1,0 +1,99 @@
+name: CI
+
+# 每次推送都先跑一遍"能不能起来"，避免把语法/导入错误直接推上线。
+# 与 deploy.yml 的区别：这里不连服务器、不需要任何 Secrets。
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - name: 安装依赖
+        run: |
+          python -m pip install -q --upgrade pip
+          pip install -q -r requirements.txt pyyaml
+
+      - name: 1) 语法检查
+        run: |
+          python -m compileall -q backend frontend shared engine migrate_business.py
+          echo "所有 .py 编译通过"
+
+      - name: 2) 导入冒烟 + 接口契约
+        env:
+          DATABASE_URL: sqlite:///${{ github.workspace }}/data/ci.db
+          API_BASE: http://127.0.0.1:8000
+        run: |
+          mkdir -p data
+          python - <<'PY'
+          import sys
+          sys.path.insert(0, ".")
+
+          import backend.main as m
+          import frontend.api_client as api
+
+          # 关键接口必须存在：改名/删路由会让前端整页白屏，这里提前拦住
+          need = {
+              "/health", "/api/bootstrap", "/api/dashboard/stats", "/api/anomalies",
+              "/api/anomalies/{anomaly_id}", "/api/trend", "/api/review/stats",
+              "/api/rules", "/api/human_review", "/api/dispositions",
+              "/api/upload", "/api/llm/config", "/api/whoami", "/api/params/change",
+          }
+          have = {r.path for r in m.app.routes if hasattr(r, "path")}
+          missing = sorted(need - have)
+          assert not missing, f"接口缺失: {missing}"
+
+          print(f"导入 OK：{len(m.app.routes)} 条路由，关键接口 {len(need)} 个齐全")
+          print(f"前端 API_BASE = {api.API_BASE}")
+          PY
+
+      - name: 3) 配置文件可被正确解析
+        run: |
+          python - <<'PY'
+          import pathlib, tomllib, yaml
+
+          # Streamlit 生产配置
+          cfg = tomllib.loads(pathlib.Path("deploy/streamlit/config.toml").read_text(encoding="utf-8"))
+          srv = cfg["server"]
+          assert srv["enableCORS"] is False, "反向代理场景必须关 CORS"
+          assert srv["enableXsrfProtection"] is False, "反向代理场景必须关 XSRF"
+          assert srv["address"] == "127.0.0.1", "生产必须只监听本机"
+          print("Streamlit 配置 OK:", sorted(srv))
+
+          # cloudflared
+          cf = yaml.safe_load(pathlib.Path("deploy/cloudflared/config.yml").read_text(encoding="utf-8"))
+          assert cf["ingress"][-1].get("service") == "http_status:404", "ingress 末尾必须有兜底"
+          print("cloudflared 配置 OK：ingress", len(cf["ingress"]), "条")
+
+          # 部署工作流
+          wf = yaml.safe_load(pathlib.Path(".github/workflows/deploy.yml").read_text(encoding="utf-8"))
+          trig = wf.get(True) or wf.get("on")
+          assert "push" in trig, "工作流未监听 push"
+          print("deploy.yml OK：jobs =", list(wf["jobs"]))
+          PY
+
+      - name: 4) 确认没有把数据/密钥带进仓库
+        run: |
+          set -e
+          if git ls-files | grep -qE '(^|/)\.env$|\.db$|\.db-wal$|llm_config\.json$'; then
+            echo "::error::仓库里出现了数据库或密钥文件，部署时会覆盖生产数据"
+            git ls-files | grep -E '(^|/)\.env$|\.db$|\.db-wal$|llm_config\.json$'
+            exit 1
+          fi
+          echo "无数据库 / 密钥文件 ✅"

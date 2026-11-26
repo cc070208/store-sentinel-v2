@@ -117,6 +117,30 @@ sentinel-v2/
 - **飞书未接**：OA 回传页只做文案预览
 - **WAL 附属文件**：备份要连 `-wal` / `-shm` 一起拷，或先 `PRAGMA wal_checkpoint(TRUNCATE)`
 
+## 开发与发布流程
+
+```
+改代码 → git commit → git push origin main
+                      ├─ CI（.github/workflows/ci.yml）：语法 / 导入 / 接口契约 / 配置解析 / 密钥检查
+                      └─ Deploy（deploy.yml）：DEPLOY_ENABLED=true 时才连服务器重启
+```
+
+本地这三步固定为：
+
+```bash
+git add -A
+git commit -m "fix: 说明改了什么"
+git push origin main
+```
+
+CI 大约 1–2 分钟。它做的事比"能编译"多一点：
+
+- 后端 30 条路由里 **14 个关键接口**必须存在（改名会让前端整页白屏）
+- `deploy/streamlit/config.toml` 必须仍然 `enableCORS=false` 且只监听 `127.0.0.1`
+- 仓库里不能出现 `.db` / `.env` / `llm_config.json`（否则部署会覆盖生产数据）
+
+任一项不过，Deploy 不会执行。
+
 ## 生产部署
 
 上线相关配置都在 `deploy/`，操作手册见 `deploy/README.md`：
