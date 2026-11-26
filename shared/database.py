@@ -137,3 +137,25 @@ def pragma_status() -> dict:
             "foreign_keys": int(conn.execute(text("PRAGMA foreign_keys")).scalar()),
             "busy_timeout": int(conn.execute(text("PRAGMA busy_timeout")).scalar()),
         }
+
+
+def log_access(email: str, source: str, role: str, store_id: str,
+               path: str, method: str, status: int, ip: str = "") -> None:
+    """写一条访问审计。
+
+    刻意不接受 Session：中间件里拿不到依赖注入的会话，而且审计必须独立短事务。
+    任何异常都在这里吞掉 —— 审计写失败不能把用户的请求也带崩。
+    """
+    from datetime import datetime
+
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text("INSERT INTO t_access_log(at,email,source,role,store_id,path,method,status,ip) "
+                     "VALUES(:at,:e,:s,:r,:st,:p,:m,:code,:ip)"),
+                {"at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                 "e": (email or "")[:64], "s": (source or "")[:16], "r": (role or "")[:24],
+                 "st": (store_id or "")[:16], "p": (path or "")[:96],
+                 "m": (method or "")[:8], "code": int(status), "ip": (ip or "")[:64]})
+    except Exception:
+        pass

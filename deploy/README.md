@@ -262,6 +262,46 @@ Get-Service cloudflared
 
 ---
 
+## 三·五、临时隧道演示（trycloudflare，无域名）
+
+适合"明天就要演示、没有服务器和域名"的场景。**本机就是服务器**。
+
+```powershell
+# 一次性：装 cloudflared
+winget install --id Cloudflare.cloudflared
+```
+
+然后双击项目根目录的两个脚本：
+
+| 脚本 | 作用 |
+|---|---|
+| `start_all.bat` | 起 FastAPI(8000) + Streamlit(8501)，并自动写入 `.streamlit/config.toml` |
+| `start_tunnel.bat` | 开前端隧道，把 `https://xxx.trycloudflare.com` 打印出来 |
+| `start_tunnel.bat api` | 额外开后端隧道（**不建议**，见下） |
+
+### 拿到链接后要改哪些变量？基本不用改
+
+| 变量 | 要不要改 | 原因 |
+|---|---|---|
+| `API_BASE` | **不改**，保持 `http://127.0.0.1:8000` | Streamlit 是**服务端**调后端，浏览器不碰 8000 |
+| `ALLOWED_ORIGINS` | **不改** | CORS 只对"浏览器直接调 API"生效，本架构没有这种调用 |
+| `TRUST_CLOUDFLARE_ACCESS` | **保持 false** | 临时隧道没有 Cloudflare Access，不存在可信身份头 |
+| `.streamlit/config.toml` | 不用手改 | `start_all.bat` 会从 `deploy/streamlit/` 复制 |
+
+**为什么不需要开后端隧道**：页面里每次数据请求，都是 Streamlit 进程在本机用
+`requests` 调 `127.0.0.1:8000`，浏览器只连 8501。多暴露 8000 等于多一个没鉴权的入口。
+
+### 这种模式的安全边界（必须知道）
+
+- 地址**任何人拿到就能打开页面**，没有登录
+- 侧边栏能切身份，因此**能切到总部看全部门店** —— 演示可以，别拿真实数据对外
+- 演示结束关掉 `cloudflared` 窗口，链接立即失效
+
+要做到"必须登录才能看"，只有两条路：正式域名 + Cloudflare Access
+（`TRUST_CLOUDFLARE_ACCESS=true`），或加一层应用内口令（约 30 行，需要可加）。
+
+---
+
 ## 模块 4：GitHub Actions 推代码即更新
 
 ### 4.1 生成部署专用 SSH 密钥

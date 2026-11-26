@@ -33,7 +33,7 @@ import urllib.request
 
 import pandas as pd
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete, select, text, update
@@ -42,10 +42,11 @@ from sqlalchemy.orm import Session
 
 import agent_logic as al
 import health as legacy_health
-from shared.database import DATABASE_URL, SessionLocal, engine, get_db, init_db, pragma_status
+from shared.database import (DATABASE_URL, SessionLocal, engine, get_db, init_db,
+                             log_access, pragma_status)
 from shared.models import (
-    AnomalyLog, Appointment, Approval, Complaint, DailyReport, Delivery, Disposition,
-    Employee, Experience, LlmConfigRow, Roster, UploadLog,
+    AccessLog, AnomalyLog, Appointment, Approval, Complaint, DailyReport, Delivery,
+    Disposition, Employee, Experience, LlmConfigRow, Roster, UploadLog,
 )
 
 try:
@@ -83,11 +84,22 @@ DEFAULT_THRESHOLDS = {
 # ============================================================
 # 身份与门店范围
 # ------------------------------------------------------------
-# 旧版是"界面上选角色"——任何人点一下就能切成总部，等于没有权限。
-# 这里改成从请求头取身份：真实部署时该头由反向代理（oauth2-proxy /
-# Cloudflare Access）注入，前端改不了，也就没法自己升权。
+# 两种身份来源，由 TRUST_CLOUDFLARE_ACCESS 决定，不能让调用方自选：
+#
+#   true （公网） 只认 Cf-Access-Authenticated-User-Email —— 该头由 Cloudflare
+#                 Access 在校验登录后注入，并且会**剥掉**客户端自带的同名头，
+#                 所以伪造不了。此时 X-User-Email 一律忽略。
+#   false（本地） 退回 X-User-Email / DEMO_EMAIL。这个头前端随便填，
+#                 仅限内网与本地演示。
+#
+# 注意：这个开关是"信任谁"的声明，不是开关本身的安全强度。
+# 只有请求**确实经过** Cloudflare Access 时，cf-access 头才可信；
+# trycloudflare 临时隧道没有 Access，所以那种场景必须保持 false。
 # ============================================================
 DEMO_EMAIL = os.getenv("DEMO_EMAIL", "hq@local")
+TRUST_CF_ACCESS = (os.getenv("TRUST_CLOUDFLARE_ACCESS") or "").strip().lower() \
+    in ("1", "true", "yes", "on")
+CF_EMAIL_HEADER = "Cf-Access-Authenticated-User-Email"
 ROLE_LABEL = {"store_manager": "店长", "regional": "区域经理",
               "auditor": "审计", "hq": "总部"}
 ROLE_SCOPE = {"store_manager": "own", "regional": "all", "auditor": "all", "hq": "all"}
@@ -105,12 +117,36 @@ def _employee(email: str) -> dict:
             "store_id": row[3], "active": int(row[4] or 0)}
 
 
-def current_user(x_user_email: str | None = Header(default=None, alias="X-User-Email")) -> dict:
-    email = (x_user_email or DEMO_EMAIL).strip()
+def _pick_email(cf_email: str | None, x_email: str | None) -> tuple[str | None, str]:
+    """解析身份，返回 (email, 来源)。
+
+    这是整个鉴权的唯一判定点，中间件和依赖都调它，避免两处逻辑漂移。
+    """
+    if TRUST_CF_ACCESS:
+        cf = (cf_email or "").strip()
+        # 关键：这里**绝不**回落到 X-User-Email 或 DEMO_EMAIL。
+        # 一旦回落，"删掉头就能变总部"的洞就又开了。
+        return (cf or None, "cf-access")
+    x = (x_email or "").strip()
+    if x:
+        return (x, "header")
+    return ((DEMO_EMAIL or "").strip() or None, "demo")
+
+
+def current_user(
+    x_user_email: str | None = Header(default=None, alias="X-User-Email"),
+    cf_email: str | None = Header(default=None, alias=CF_EMAIL_HEADER),
+) -> dict:
+    email, source = _pick_email(cf_email, x_user_email)
+    if not email:
+        raise HTTPException(
+            status_code=401,
+            detail=("未通过 Cloudflare Access 认证：请求里没有 "
+                    f"{CF_EMAIL_HEADER}。若是本地环境，请把 TRUST_CLOUDFLARE_ACCESS 设为 false"))
     user = _employee(email)
     if not user.get("active"):
         raise HTTPException(status_code=401, detail=f"账号 {email} 未登记或已停用")
-    return user
+    return {**user, "_source": source}
 
 
 def _visible_stores(user: dict) -> list[str]:
@@ -342,6 +378,30 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def audit_middleware(request: Request, call_next):
+    """访问审计：谁、用哪个身份来源、看了哪家店、结果如何。
+
+    记在响应之后，所以能拿到真实状态码（403/409 这些越权和冲突也要留痕）。
+    只记接口请求，不记静态资源；任何异常都在 log_access 里被吞掉，
+    审计写失败绝不会把用户请求带崩。
+    """
+    response = await call_next(request)
+    path = request.url.path
+    if path.startswith("/api/") or path == "/health":
+        try:
+            email, source = _pick_email(request.headers.get(CF_EMAIL_HEADER),
+                                        request.headers.get("X-User-Email"))
+            role = (_employee(email).get("role") or "") if email else ""
+            log_access(email or "(匿名)", source, role,
+                       request.query_params.get("store") or "",
+                       path, request.method, response.status_code,
+                       request.client.host if request.client else "")
+        except Exception:
+            pass
+    return response
 
 
 class AssignRequest(BaseModel):
@@ -949,7 +1009,24 @@ def whoami(user: dict = Depends(current_user)) -> dict:
         "email": user["email"], "name": user["name"], "role": user["role"],
         "role_label": ROLE_LABEL.get(user["role"], user["role"]),
         "store_id": user.get("store_id"), "stores": _visible_stores(user),
+        "trust_cf_access": TRUST_CF_ACCESS, "identity_source": user.get("_source"),
     })
+
+
+@app.get("/api/access_log")
+def access_log(limit: int = 100, user: dict = Depends(current_user)) -> dict:
+    """访问审计。只对总部/审计开放 —— 店长看别人的访问记录本身就是越权。"""
+    if user["role"] not in ("hq", "auditor", "regional"):
+        raise HTTPException(status_code=403, detail="当前角色无权查看访问审计")
+    limit = max(1, min(int(limit), 500))
+    with engine.connect() as conn:
+        rows = [dict(r._mapping) for r in conn.execute(text(
+            "SELECT at, email, source, role, store_id, path, method, status, ip "
+            "FROM t_access_log ORDER BY id DESC LIMIT :n"), {"n": limit})]
+    src_label = {"cf-access": "Cloudflare Access", "header": "请求头（本地）", "demo": "演示账号"}
+    for r in rows:
+        r["source_label"] = src_label.get(r.get("source") or "", r.get("source") or "")
+    return {"count": len(rows), "trust_cf_access": TRUST_CF_ACCESS, "items": rows}
 
 
 @app.get("/api/employees")

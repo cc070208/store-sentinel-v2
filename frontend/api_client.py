@@ -130,6 +130,12 @@ def get_dispositions(store: str, day: str | None = None) -> list:
     return _call("GET", "/api/dispositions", params=_q(store=store, day=day))
 
 
+@st.cache_data(ttl=30, show_spinner=False)
+def get_access_log(limit: int = 50) -> dict:
+    """访问审计。缓存 30 秒：它是"实时在看谁"，等太久就没意义。"""
+    return _call("GET", "/api/access_log", params=_q(limit=limit))
+
+
 @st.cache_data(ttl=120, show_spinner=False)
 def get_trend(store: str, start: str, end: str) -> dict:
     return _call("GET", "/api/trend", params=_q(store=store, start=start, end=end))

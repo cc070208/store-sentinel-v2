@@ -852,6 +852,29 @@ def page_health() -> None:
                        "变更": f"{r.get('status_before')} → {r.get('status_after')}"}
                       for r in rows], hide_index=True, **STRETCH)
 
+    # ④ 访问审计：谁在什么时候看了哪家店。出问题要能答上来。
+    st.markdown("**④ 访问审计（最近 50 条）**")
+    alog, aerr = _guard(api.get_access_log, 50)
+    if aerr:
+        # 店长查看访问审计属于越权，这里只是提示，不该把整页打红
+        st.caption(aerr)
+    else:
+        mode = "强制（只认 Cloudflare Access）" if alog.get("trust_cf_access") \
+            else "本地（认同请求头，可伪造）"
+        st.caption(f"身份模式：{mode}　·　共 {alog.get('count', 0)} 条")
+        items = alog.get("items") or []
+        if not items:
+            st.caption("暂无记录。")
+        else:
+            st.dataframe(
+                [{"时间": r.get("at"), "身份": r.get("email"),
+                  "来源": r.get("source_label"), "角色": r.get("role"),
+                  "门店": r.get("store_id") or "—", "接口": r.get("path"),
+                  "方法": r.get("method"), "结果": r.get("status")}
+                 for r in items],
+                hide_index=True, **STRETCH,
+                column_config={"结果": st.column_config.NumberColumn("结果", width="small")})
+
 
 # ============================================================
 # 8) 系统配置

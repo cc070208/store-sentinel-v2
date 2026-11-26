@@ -239,3 +239,25 @@ class UploadLog(Base):
     skipped: Mapped[int | None] = mapped_column(Integer)
     operator: Mapped[str | None] = mapped_column(String(64))
     at: Mapped[str | None] = mapped_column(String(19))
+
+
+class AccessLog(Base):
+    """访问审计（t_access_log）。
+
+    解决一个具体问题：出事时答不出"谁在什么时候看了哪家店"。
+    只记 API 请求，不记静态资源；写入失败绝不影响业务请求。
+    """
+
+    __tablename__ = "t_access_log"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    at: Mapped[str] = mapped_column(String(19), nullable=False)
+    email: Mapped[str | None] = mapped_column(String(64))
+    # cf-access = Cloudflare 注入的可信身份；header = 本地降级；demo = 兜底账号
+    source: Mapped[str | None] = mapped_column(String(16))
+    role: Mapped[str | None] = mapped_column(String(24))
+    store_id: Mapped[str | None] = mapped_column(String(16))
+    path: Mapped[str | None] = mapped_column(String(96))
+    method: Mapped[str | None] = mapped_column(String(8))
+    status: Mapped[int | None] = mapped_column(Integer)
+    ip: Mapped[str | None] = mapped_column(String(64))
