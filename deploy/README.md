@@ -24,6 +24,21 @@ deploy/
 
 ## 0. 首次部署（每台机器只做一次）
 
+### 0.0 一条命令搞定（推荐）
+
+```bash
+# 在服务器上以 root 执行
+curl -fsSL https://raw.githubusercontent.com/cc070208/store-sentinel-v2/main/deploy/linux/bootstrap-server.sh -o /tmp/bs.sh
+sudo bash /tmp/bs.sh
+```
+
+脚本会：装系统依赖 → 建 `sentinel` 账号 → 克隆仓库 → 建 venv 装依赖 → 生成 `.env` →
+装 Streamlit 生产配置 → 注册并启动两个 systemd 服务 → 健康检查。
+
+> 私有仓库需要先在该账号下配好 Deploy Key，否则克隆这步会失败（脚本会提示）。
+
+跑完后只剩两件事：编辑 `.env`、把种子库 `scp` 到 `data/`。下面是手工步骤，供排查用。
+
 ### 0.1 目录与账号
 
 ```bash
