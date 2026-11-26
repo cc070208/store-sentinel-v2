@@ -11,6 +11,9 @@ Type=simple
 User=sentinel
 Group=sentinel
 WorkingDirectory=/opt/sentinel-v2
+# ProtectHome=true 会让 /home 不可达，Streamlit 启动时会去读 ~/.streamlit/secrets.toml
+# 并因 EACCES 直接崩掉。把 HOME 指到工程目录，顺便让它的配置目录落在 .streamlit/ 下
+Environment=HOME=/opt/sentinel-v2
 EnvironmentFile=-/opt/sentinel-v2/.env
 # Streamlit 进程是"客户端"，它调后端走本机 127.0.0.1（不走公网域名）：
 # 少一次 TLS 往返，也不受 Cloudflare 抖动影响。

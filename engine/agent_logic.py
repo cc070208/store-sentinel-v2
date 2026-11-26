@@ -988,7 +988,7 @@ def detect_anomalies(
         _skip1 = ""
         if _denom1 < _P["min_denom"]:
             _skip1 = (f"当日有效预约仅 {_denom1} 单"
-                      f"（<{_P["min_denom"]}），分母太小不判定")
+                      f"（<{_P['min_denom']}），分母太小不判定")
         elif not m.get("baseline_reliable"):
             _skip1 = m.get("baseline_note") or "基线不可信，未做判定"
 
