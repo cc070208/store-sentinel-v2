@@ -8,6 +8,10 @@ streamlit>=1.36,<2.0
 pandas>=2.2,<4.0
 python-multipart>=0.0.9
 
+# 复盘经验库（engine/rag_store.py）。缺了不会报错，只是每次归档静默失败、
+# 重启后经验清零——新机器部署必须装，不要靠“本地能跑”判断。
+chromadb>=1.0,<2.0
+
 # 飞书自建应用：发卡片 + 长连接收卡片回调（card.action.trigger）
 # 只做 webhook 触达的话可以不装，代码里是懒加载 + 缺依赖只告警
 lark-oapi>=1.4,<2.0
