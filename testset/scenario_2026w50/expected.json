@@ -1,0 +1,65 @@
+{
+  "meta": {
+    "start": "2026-11-26",
+    "end": "2026-12-16",
+    "trigger_day": "2026-12-16",
+    "seed": 42
+  },
+  "expect": [
+    {
+      "store": "S01",
+      "scenario": "触达失效",
+      "rules": [
+        "R-01"
+      ],
+      "cause_keyword": "触达失效"
+    },
+    {
+      "store": "S02",
+      "scenario": "供应链缺货",
+      "rules": [
+        "R-02"
+      ],
+      "cause_keyword": "供应链缺货"
+    },
+    {
+      "store": "S03",
+      "scenario": "售后响应失效",
+      "rules": [
+        "R-03"
+      ],
+      "cause_keyword": "售后响应"
+    },
+    {
+      "store": "S05",
+      "scenario": "到店体验差",
+      "rules": [
+        "R-01"
+      ],
+      "cause_keyword": "到店体验差"
+    },
+    {
+      "store": "S06",
+      "scenario": "新人手法不熟练",
+      "rules": [
+        "R-04"
+      ],
+      "cause_keyword": "新人手法不熟练"
+    },
+    {
+      "store": "S07",
+      "scenario": "因果链：缺货→延迟→客诉",
+      "rules": [
+        "R-02",
+        "R-04"
+      ],
+      "cause_keyword": "交付延误"
+    },
+    {
+      "store": "S09",
+      "scenario": "健康对照",
+      "rules": [],
+      "cause_keyword": "无异常"
+    }
+  ]
+}

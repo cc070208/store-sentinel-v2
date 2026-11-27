@@ -75,9 +75,26 @@ class Roster(Base):
     on_duty: Mapped[str | None] = mapped_column("在岗状态", String(16))
 
 
+class DimStaff(Base):
+    """门店人员档案（dim_staff）：工号 → 姓名。
+
+    排班表里只有 `S01-T05` 这种工号，没有姓名。指派给人看的时候
+    "S01-T05 · 客服" 没人认得是谁，店长没法确认自己派对了人。
+    姓名单独放维度表，而不是往排班表加列：排班按天×人存 30 天，
+    姓名塞进去会重复几千行，改名还得改历史。
+    """
+
+    __tablename__ = "dim_staff"
+
+    staff_id: Mapped[str] = mapped_column("staff_id", String(24), primary_key=True)
+    store_id: Mapped[str] = mapped_column("store_id", String(16), index=True)
+    name: Mapped[str] = mapped_column("name", String(32), nullable=False)
+    post: Mapped[str | None] = mapped_column("post", String(24))
+    active: Mapped[int | None] = mapped_column("active", Integer, default=1)
+
+
 class AnomalyLog(Base):
     """检出的报警留档：规则准确率、误报率的分母靠它。"""
-
     __tablename__ = "t_anomaly_log"
     __table_args__ = (UniqueConstraint("store_id", "biz_date", "anomaly_id", name="uq_anomaly"),)
 
@@ -103,7 +120,12 @@ class Disposition(Base):
     store_id: Mapped[str] = mapped_column("store_id", String(16), index=True)
     biz_date: Mapped[str] = mapped_column("biz_date", String(10), index=True)
     action: Mapped[str] = mapped_column("action", String(24))
+    # owner 永远是**主责**工号：超时催办、完成确认、经验归档、绩效口径都认它。
+    # 多人协同时主责不会被"稀释"成一群人，责任必须能落到一个人头上。
     owner: Mapped[str | None] = mapped_column("owner", String(48))
+    # owner_team 存 JSON 数组（如 ["S01-T05","S01-T02"]），第一位=owner，其余为协同。
+    # 空/单元素表示没有协同人；老数据该列为 NULL，按单人处理。
+    owner_team: Mapped[str | None] = mapped_column("owner_team", String(255))
     owner_role: Mapped[str | None] = mapped_column("owner_role", String(24))
     reason: Mapped[str | None] = mapped_column("reason", String(255))
     status_before: Mapped[str | None] = mapped_column("status_before", String(16))
@@ -196,6 +218,30 @@ class Approval(Base):
     applied_at: Mapped[str | None] = mapped_column(String(19))
 
 
+class ThresholdApply(Base):
+    """阈值调整申请（fact_threshold_apply）。
+
+    店长只能提业务理由和调整方向，**不填数值**；真正改哪个参数、改成多少，
+    由总经理审批时现场决定并写回 dim_param。这样"判定标准变了"始终有一个
+    明确的责任人和一份可追溯的原始诉求。
+    """
+    __tablename__ = "fact_threshold_apply"
+
+    apply_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    store_id: Mapped[str] = mapped_column(String(16), nullable=False)
+    applicant: Mapped[str] = mapped_column(String(64), nullable=False)
+    reason: Mapped[str] = mapped_column(String(500), nullable=False)
+    direction: Mapped[str | None] = mapped_column(String(32))
+    status: Mapped[str | None] = mapped_column(String(16), default="待审批")
+    created_at: Mapped[str | None] = mapped_column(String(19))
+    decided_by: Mapped[str | None] = mapped_column(String(64))
+    decided_at: Mapped[str | None] = mapped_column(String(19))
+    approval_note: Mapped[str | None] = mapped_column(String(500))
+    # 审批时由总经理填写，申请阶段一律为空
+    param_key: Mapped[str | None] = mapped_column(String(32))
+    new_value: Mapped[float | None] = mapped_column(Float)
+
+
 class Employee(Base):
     """身份与角色（dim_employee）。
 
@@ -261,3 +307,56 @@ class AccessLog(Base):
     method: Mapped[str | None] = mapped_column(String(8))
     status: Mapped[int | None] = mapped_column(Integer)
     ip: Mapped[str | None] = mapped_column(String(64))
+
+
+class PostMortem(Base):
+    """结构化复盘（post_mortem）。
+
+    为什么不叫 t_post_mortem：这张表是给 Agent 当"经验库"用的知识原料，
+    不是流水账；命名按业务语义走。
+
+    一条异常只留一份复盘（anomaly_id 主键）。重复提交视为"修改复盘"，
+    而不是追加一条 —— 否则向量库里会出现同一件事的多个版本，检索时互相打架。
+    """
+
+    __tablename__ = "post_mortem"
+
+    anomaly_id: Mapped[str] = mapped_column(String(48), primary_key=True)
+    store_id: Mapped[str] = mapped_column(String(16), index=True)
+    biz_date: Mapped[str] = mapped_column(String(10), index=True)
+    # ①现象 ②根因 ③措施 —— 这三栏是拼检索文本的唯一来源
+    phenomenon: Mapped[str] = mapped_column(String(500), nullable=False)
+    root_cause: Mapped[str] = mapped_column(String(500), nullable=False)
+    fix_action: Mapped[str] = mapped_column(String(500), nullable=False)
+    # 处理耗时由后端按"首次指派 -> 提交复盘"计算，不接受手填：
+    # 手填的分钟数在复盘里没有任何可信度，还会让人为了凑整而编数字。
+    duration_minutes: Mapped[int | None] = mapped_column(Integer)
+    # 异常特征快照：检索时需要按指标/严重度过滤，避免回表重算
+    metric_key: Mapped[str | None] = mapped_column(String(24))
+    severity: Mapped[str | None] = mapped_column(String(4))
+    rule_code: Mapped[str | None] = mapped_column(String(8))
+    title: Mapped[str | None] = mapped_column(String(64))
+    filled_by: Mapped[str | None] = mapped_column(String(64))
+    filled_role: Mapped[str | None] = mapped_column(String(24))
+    created_at: Mapped[str] = mapped_column(String(19), nullable=False)
+    updated_at: Mapped[str | None] = mapped_column(String(19))
+    # 模块三用：写入向量库后的 id，便于回溯/更新/删除
+    vector_id: Mapped[str | None] = mapped_column(String(64))
+
+
+class FeishuEvent(Base):
+    """飞书回调幂等表（t_feishu_event）。
+
+    飞书在超时或网络抖动时会重推同一事件。不做幂等，一次点击会写两条
+    「已指派 → 已指派」的处置记录，审计轨迹立刻失去可信度。
+    """
+
+    __tablename__ = "t_feishu_event"
+
+    event_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    action_code: Mapped[str | None] = mapped_column(String(16))
+    anomaly_id: Mapped[str | None] = mapped_column(String(48))
+    store_id: Mapped[str | None] = mapped_column(String(16))
+    operator: Mapped[str | None] = mapped_column(String(64))
+    result: Mapped[str | None] = mapped_column(String(255))
+    at: Mapped[str | None] = mapped_column(String(19))

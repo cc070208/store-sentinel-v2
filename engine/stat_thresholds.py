@@ -184,7 +184,7 @@ def robust_baseline(values: Sequence[float], min_n: int = MIN_BASELINE_N,
                     "n": n, "reliable": True, "note": note}
         return {"center": center, "sigma": 0.0, "mad": mad, "iqr": iqr,
                 "n": n, "reliable": False,
-                "note": f"基线 {n} 天完全无波动（MAD=IQR=0），无法判断今日是否反常"}
+                "note": f"基线 {n} 天完全无波动（MAD=IQR=0），无法判断该日是否反常"}
 
     # σ 下限：MAD 在"几乎恒定"的序列上会算出极小的值，
     # 让正常波动变成几十个 σ。业务上给一个最小尺度兜底。

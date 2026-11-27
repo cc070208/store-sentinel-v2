@@ -10,6 +10,7 @@ deploy/
 │   ├── sentinel-api.service        systemd 单元（FastAPI :8000）
 │   ├── sentinel-web.service        systemd 单元（Streamlit :8501）
 │   ├── restart.sh                  重启 + 健康检查（Actions 调用）
+│   ├── set_llm_key.sh              一键设置/清除 API Key（自动重启服务）
 │   ├── logrotate-sentinel          日志切割
 │   └── sudoers-sentinel            只允许重启这两个服务的 sudo 规则
 ├── windows/
@@ -73,7 +74,7 @@ DATABASE_URL=sqlite:///./data/sentinel.db
 API_BASE=http://127.0.0.1:8000
 ALLOWED_ORIGINS=https://app.你的域名.com,https://api.你的域名.com
 DEMO_EMAIL=hq@local
-SENTINEL_LLM_KEY=            # 留空则走规则引擎；填了归因才调模型
+SENTINEL_LLM_KEY=            # 留空则用网页保存的 Key；两边都没有才走规则引擎
 SENTINEL_FEISHU_WEBHOOK=
 ```
 
@@ -152,6 +153,84 @@ Get-Content .\logs\api.log -Tail 50 -Wait
 # 卸载
 .\deploy\windows\install-services.ps1 -Uninstall
 ```
+
+---
+
+## 一·五、API Key 存放：三条路径，只选一条
+
+Key 只有三个可能的落点，**优先级从高到低**，同时存在时高优先级生效：
+
+| 路径 | 存在哪 | 谁能改 | 适合 | 代价 |
+|---|---|---|---|---|
+| ① 进程环境变量 | systemd unit 的 `Environment=` 或容器 env | root | 容器 / K8s / 临时覆盖 | 写进 unit 或 compose 文件，容易被一起提交到 git |
+| ② `.env` + `EnvironmentFile`（**生产推荐**） | `/opt/sentinel-v2/.env`，systemd 注入 | root / `sentinel` 用户 | 单机 ECS、多人共用 | 要 SSH；网页 Key 框变只读 |
+| ③ 网页配置 | `data/sentinel.db` 的 `t_llm_config` | 总部角色 | 本地开发、内网演示 | 能登管理页的人都能换 Key |
+
+**只要 `.env` 里有 `SENTINEL_LLM_KEY`，网页的 Key 输入框就会禁用**，显示「由服务器运维设置」，
+掩码只给尾 4 位。这是刻意的：否则会出现「网页提示保存成功、实际用的还是旧 Key」这种
+最难排查的假象。此时网页仍可改服务商、模型、Base URL 和启用开关。
+
+### 标准做法（ECS，4 步）
+
+```bash
+# 1. 登录
+ssh ubuntu@<公网IP>
+
+# 2. 写入（交互式，输入不回显、不进 shell 历史；内部会 chmod 600 + 重启服务）
+cd /opt/sentinel-v2
+sudo bash deploy/linux/set_llm_key.sh
+#   自动化场景（CI/批量）：echo 'sk-xxx' | sudo bash deploy/linux/set_llm_key.sh --stdin
+
+# 3. 验证（在服务器本机跑，避开 Nginx 口令）
+curl -s -H 'X-User-Email: hq@local' http://127.0.0.1:8000/api/llm/config \
+  | python3 -m json.tool | grep -E 'source|locked|key_mask|usable'
+#   期望：source=env  locked=true  key_mask=…后4位  usable=true
+
+# 4. 真连通测试（会真的发一次请求，产生几厘钱）
+curl -s -X POST -H 'X-User-Email: hq@local' http://127.0.0.1:8000/api/llm/test \
+  | python3 -m json.tool
+```
+
+脚本做三件事：写入 / 收紧权限（`600`，属主 `sentinel:sentinel`）/ 重启 `sentinel-api`。
+不需要手工 `daemon-reload`——那只在改 unit 文件时才需要。
+
+### 轮换与撤销
+
+```bash
+# 换 Key：把上一步再跑一遍，新值原地替换旧值（不会留下多行）
+sudo bash deploy/linux/set_llm_key.sh
+
+# 撤销锁定，改回「网页配置」
+sudo bash deploy/linux/set_llm_key.sh --clear
+```
+
+轮换不需要停机：脚本 restart 一次，约 3 秒，期间请求会重连。
+
+### Key 泄露了怎么办
+
+1. **先吊销**：到服务商控制台把旧 Key 删除/禁用（不要先改配置，先断掉可用性）。
+2. 用 `set_llm_key.sh` 写入新 Key，跑一次 `/api/llm/test`。
+3. 查有没有被提交进 git：`git log --all -p -- .env .env.local | grep -i 'sk-'`；
+   有的话不只是删文件，要 `git filter-repo` 重写历史并强制推送。
+4. 查用量账单，确认泄露窗口内没有异常调用。
+5. 查日志有没有明文落盘：`grep -c 'sk-' logs/api.log`（正常应为 0）。
+
+### 六个容易踩的坑
+
+| 坑 | 后果 | 正确做法 |
+|---|---|---|
+| `export SENTINEL_LLM_KEY=sk-xxx` 再启动 | 明文进 `~/.bash_history`，`ps e` 也能看到 | 只用脚本写 `.env`，或用 `read -s` |
+| 用 Windows 记事本改 `.env` | 带 BOM / CRLF，Key 尾部多一个 `\r` → 401，但掩码看着正常 | 用 `set_llm_key.sh` 或 `vi` |
+| `.env` 权限 644 | 同机任何用户可读 | 脚本已 `chmod 600`；手工改完自己补一次 |
+| 改完 `.env` 不重启 | 环境变量是进程启动时读的，不重启永远用旧值 | 脚本已自动 restart |
+| 在 unit 里写 `Environment=SENTINEL_LLM_KEY=...` | 和 `.env` 同名时**后加载的覆盖先加载的**，排查时两处对不上 | 只留一处：优先 `.env` |
+| 把 `.env` 打进 Docker 镜像 / compose | 镜像推到仓库 = Key 公开 | 用 `env_file:` 挂载，或运行时注入 |
+
+**迁移机器时**备份三样：`.env`（服务器 Key）、`data/sentinel.db`（网页 Key 与业务数据）、
+`data/chroma/`（复盘向量库）。只拷代码不拷这三样，模型会退回规则引擎、历史经验检索会变空。
+
+> 安全提醒：`.env` 已在 `.gitignore` 里；Key 明文只存在于 `.env` 和 `data/sentinel.db`
+> 两个受控位置。接口任何角色都只回传尾 4 位掩码，不回传明文。
 
 ---
 
@@ -351,6 +430,11 @@ push main → SSH 登录 → git fetch + reset --hard origin/main
          → bash deploy/linux/restart.sh
          → 轮询 /health 与 /_stcore/health，任一超时则整个 Action 失败
 ```
+
+> **多人指派上线时的额外一步**：`shared/models.py` 新增了 `dim_staff`（工号→姓名）。
+> 建表由启动时的 `create_all` 自动完成，但姓名要靠
+> `python migrate_staff_names.py` 回填，否则指派列表只会显示 `S01-T05`。
+> 该脚本幂等（只补空缺、不覆盖人工改过的姓名），可以随每次部署顺手跑。
 
 Windows 目标把仓库变量 `DEPLOY_TARGET` 设成 `windows`，会改走
 `deploy\windows\deploy.ps1`（同样的拉取 + 重启 + 健康检查）。

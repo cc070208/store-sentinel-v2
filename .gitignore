@@ -11,6 +11,10 @@ data/*.csv
 uploads/
 *.bak
 *.bak_*
+*.bak-*
+
+# 复盘向量库：跟着 data 目录备份，但不进代码仓库
+data/chroma/
 
 # ---------- 日志 ----------
 logs/
@@ -46,3 +50,4 @@ _mk*.py
 _crlf*.py
 _dryrun.bat
 _probe*.bat
+_start_*.bat

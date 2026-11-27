@@ -7,3 +7,7 @@ requests>=2.31,<3.0
 streamlit>=1.36,<2.0
 pandas>=2.2,<4.0
 python-multipart>=0.0.9
+
+# 飞书自建应用：发卡片 + 长连接收卡片回调（card.action.trigger）
+# 只做 webhook 触达的话可以不装，代码里是懒加载 + 缺依赖只告警
+lark-oapi>=1.4,<2.0

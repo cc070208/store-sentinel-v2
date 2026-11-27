@@ -74,6 +74,8 @@ def _add_missing_columns() -> None:
             "param_key": "TEXT", "new_value": "REAL",
             "store_id": "TEXT", "applied_at": "TEXT",
         },
+        # 多人指派：owner 仍是主责，owner_team 存 JSON 数组（首位=主责）
+        "t_disposition": {"owner_team": "TEXT"},
     }
     with engine.begin() as conn:
         for table, cols in wanted.items():

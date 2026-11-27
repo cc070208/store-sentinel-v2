@@ -23,8 +23,8 @@ st.set_page_config(page_title="门店经营异常哨兵", layout="wide")
 ui_theme.inject()
 
 NAV_LABELS = {
+    "today": "🚨 昨日异常",
     "agent": "🤖 Agent 工作台",
-    "today": "🚨 今日异常",
     "week": "📈 每周复盘",
     "rules": "⚙️ 规则 · 例外",
     "review": "🧑‍⚖️ 人审表",
@@ -41,12 +41,18 @@ METRIC_DEFAULTS = {"hint": "", "better": "up", "unit": "day", "note": "", "issue
                    "delta": None, "delta_pct": None, "z": None, "baseline": None,
                    "baseline_days": 0, "window_days": 7, "available": True}
 STRETCH = {"width": "stretch"}
+# 与后端 THRESHOLD_DIRECTIONS 保持一致：店长只选方向，不填数值
+THRESHOLD_DIRECTIONS = ("放宽报警线", "收紧报警线", "调整其他参数")
+# 误报理由里出现这些词，就引导去走正式的阈值申请流程
+THRESHOLD_HINT_WORDS = ("阈值", "报警线", "太严", "过严", "太高", "过高", "误报率")
 
 
 def _tag_cls(status: str) -> str:
     if status.startswith(("已完成", "已忽略")):
         return "done"
-    return "assigned" if status.startswith("已指派") else "pending"
+    # 旧数据里可能还有「待验收」（双角色验收已取消），仍按"有人在处理"着色，
+    # 不能落回灰色"待处理"——那会让人以为还没人管。
+    return "assigned" if status.startswith(("已指派", "待验收")) else "pending"
 
 
 def _guard(fn, *args, **kw):
@@ -64,6 +70,21 @@ def _flash() -> None:
     if msg:
         kind, text = msg if isinstance(msg, tuple) else ("success", msg)
         (st.success if kind == "success" else st.warning)(text)
+
+
+# ============================================================
+# 深链：飞书卡片按钮 -> /k?k=口令&n=ANM-xxx -> /?anomaly=ANM-xxx&store=S01
+# ------------------------------------------------------------
+# 参数必须在侧边栏控件**创建之前**落进 session_state，否则
+# selectbox 已经渲染完，再改值只会等下一次 rerun 才生效。
+# ============================================================
+_qp = st.query_params
+_WANT_ANOMALY = (_qp.get("anomaly") or "").strip()
+_WANT_STORE = (_qp.get("store") or "").strip()
+_WANT_DAY = (_qp.get("day") or "").strip()
+if _WANT_ANOMALY:
+    st.session_state["focus_anomaly"] = _WANT_ANOMALY
+    st.query_params.clear()          # 参数已消费，清掉避免刷新后反复定位
 
 
 # ============================================================
@@ -102,8 +123,12 @@ with st.sidebar:
     if not stores:
         st.error(f"{who['role_label']} 名下没有门店，请检查 dim_employee 的 store_id")
         st.stop()
+    # 深链带来的门店 / Agent 跨店分析回跳，都在控件创建前落进 session_state
+    _store_pend = (st.session_state.pop("agent_store_pend", None)
+                   or (_WANT_STORE if _WANT_STORE in stores else None))
+    if _store_pend:
+        st.session_state["store"] = _store_pend
     store = st.selectbox("门店", stores, index=0, key="store")
-
     boot, err = _guard(api.get_bootstrap, store)
     if err:
         st.error(err)
@@ -112,8 +137,13 @@ with st.sidebar:
     if not dates:
         st.error("库里没有可用经营日，先执行 `python migrate_business.py`")
         st.stop()
-    day = st.selectbox("经营日", dates, index=0, key="day",
+    if _WANT_DAY and _WANT_DAY in dates:
+        st.session_state["day"] = _WANT_DAY
+    # 默认选"最新有数据的经营日"（通常是昨天）：门店闭店汇总后才出数，
+    # 选"今天"永远是半截数据，会把晨会带进误判。
+    day = st.selectbox("经营日（T-1）", dates, index=0, key="day",
                        format_func=lambda s: cn_date(s))
+    st.caption("默认最新经营日；切到更早日期即为历史复盘")
     lookback = st.slider("基线窗口（天）", 3, 30,
                          int(boot["thresholds"].get("lookback", 7) or 7), key="lookback")
 
@@ -140,7 +170,7 @@ with st.sidebar:
 # ============================================================
 st.markdown("## 🛰️ 门店经营异常哨兵")
 st.caption(
-    f"{who['role_label']}视角 · **{store}** · 经营日 **{cn_date(day)}** · "
+    f"数据截止至 **{cn_date(day)}**（T-1 闭店汇总）· {who['role_label']}视角 · **{store}** · "
     f"动态基线：比率/天数型取过去 **{lookback}** 天的**中位数**（波动尺度 1.4826×MAD）；"
     f"报警线 = 偏离中位数 **{boot['thresholds'].get('z_warn', 3.0):.1f}σ**，"
     f"投诉件数用 **Poisson 上尾 < {boot['thresholds'].get('count_alpha', 0.01):.2%}**"
@@ -148,6 +178,13 @@ st.caption(
 if _ok:
     st.markdown('<div class="hdr-pill"><span class="dot"></span>数据已就绪 · 5 张核心表</div>',
                 unsafe_allow_html=True)
+
+# 跨页跳转统一走 pending 通道：直接写已实例化的 nav_page 会抛
+# StreamlitWidgetAlreadyInstantiatedError（踩过两次）
+_nav_pend = (st.session_state.pop("thr_nav_pend", None)
+             or st.session_state.pop("agent_nav_pend", None))
+if _nav_pend:
+    st.session_state["nav_page"] = _nav_pend
 
 page = st.segmented_control("页面导航", options=list(NAV_LABELS), default="today",
                             format_func=lambda k: NAV_LABELS[k], key="nav_page",
@@ -296,7 +333,7 @@ def _status_card(info: dict) -> None:
         f'<div style="background:#E7F6EC;border:1px solid #B7E1C4;border-radius:8px;'
         f'padding:12px 14px;font-size:13px;line-height:1.9;">'
         f'<div style="color:#1F7A3D;font-weight:600;">当前状态：已指派</div>'
-        f'<div>处理人：<b>{info.get("assignee") or "—"}</b></div>'
+        f'<div>处理组：<b>{info.get("team_text") or info.get("assignee") or "—"}</b></div>'
         f'<div>指派时间：{at}</div>'
         f'<div>已等待：{waited}</div>'
         f'</div>', unsafe_allow_html=True)
@@ -308,6 +345,93 @@ def _status_card(info: dict) -> None:
             unsafe_allow_html=True)
 
 
+def _post_mortem_form(card: dict, detail: dict, status: str, anchor: str) -> None:
+    """完成前的强制复盘表单（模块二）。
+
+    耗时不由用户填：后端按「首次指派 → 提交」自动算。
+    手填分钟数在复盘里没有可信度，还会逼着人凑整。
+    """
+    info = detail.get("assign_info") or {}
+    est = info.get("minutes")          # 字段名是 minutes，不是 waited_minutes
+    st.markdown("**结构化复盘（必填 · 提交后直接归档为「已完成」，并立即沉淀到经验库）**")
+    if est:
+        st.caption(f"系统记录已等待约 {int(est)} 分钟。耗时会按「首次指派 → 现在」自动重算，不用你填。")
+
+    with st.form(key=f"pmform_{anchor}", clear_on_submit=False, border=True):
+        phenomenon = st.text_area(
+            "① 现象：具体表现（谁、什么时间、多少）", height=88,
+            placeholder="例：10:00–12:00 到店 3 人 / 预约 9 人，2 名验配师临时调休")
+        root_cause = st.text_area(
+            "② 根因：为什么会发生（写明排查过程与排除项）", height=88,
+            placeholder="例：调休未同步排班表，实际在岗 1 人；已排除系统漏数（对账一致）")
+        fix_action = st.text_area(
+            "③ 措施：做了什么、效果如何、如何避免复发", height=88,
+            placeholder="例：从 S03 临时调 1 人支援，当日补齐 6 台；调休须同步排班系统")
+
+        ready = all(len((x or "").strip()) >= 4 for x in (phenomenon, root_cause, fix_action))
+        c1, c2 = st.columns([2, 1])
+        with c1:
+            # 注意：不能写 disabled=not ready。表单内输入不触发 rerun，
+            # disabled 只在首次渲染算一次，按钮会永远灰着点不动。
+            # 校验放在提交之后（下面 if submitted 里）。
+            submitted = st.form_submit_button("提交复盘并确认完成", type="primary",
+                                              **STRETCH)
+        with c2:
+            cancelled = st.form_submit_button("取消", **STRETCH)
+        st.caption("三栏各至少 4 个字——空着的复盘等于没沉淀，提交时会被拦下。")
+
+        if cancelled:
+            st.session_state.pop(f"pm_open_{anchor}", None)
+            st.rerun()
+
+        if submitted:
+            if not ready:
+                st.error("请把①现象、②根因、③措施 都填满（每栏至少 4 个字）再提交。")
+                return
+            out, e = _write_guard(
+                api.complete_anomaly, anchor, store, day,
+                phenomenon.strip(), root_cause.strip(), fix_action.strip(), status,
+                metric_key=card.get("metric_key"), severity=card.get("severity"),
+                rule_code=card.get("rule_code"),
+                title=card.get("title") or card.get("type"))
+            if e:
+                st.error(e)
+            else:
+                st.session_state.pop(f"pm_open_{anchor}", None)
+                mins = out.get("duration_minutes")
+                vec = out.get("vector") or {}
+                vec_msg = " · 经验已入库" if vec.get("ok") else " · 经验库写入待重试"
+                st.session_state["flash"] = (
+                    "success",
+                    f'{anchor} 已确认完成，三栏复盘已归档{vec_msg}'
+                    + (f"（耗时 {mins} 分钟）" if mins else ""))
+                st.rerun()
+
+
+def _show_post_mortem(anchor: str) -> None:
+    """已完成/已忽略时展示已填的复盘，让"经验"能被后来的人看到。"""
+    pm, e = _guard(api.get_post_mortem, anchor)
+    if e or not (pm or {}).get("exists"):
+        return
+    it = pm["item"]
+    with st.expander("📚 本次复盘（已进入经验库）", expanded=False):
+        st.markdown(f"**现象**　{it.get('phenomenon')}")
+        st.markdown(f"**根因**　{it.get('root_cause')}")
+        st.markdown(f"**措施**　{it.get('fix_action')}")
+        st.caption(f"耗时 {it.get('duration_minutes') or '—'} 分钟 · "
+                   f"{it.get('filled_by') or '—'} · {it.get('updated_at') or ''}"
+                   + ("　·　已向量化" if it.get("vectorized") else "　·　待向量化"))
+
+
+def _make_ig_change(anchor: str):
+    """忽略理由里出现阈值类词汇时打标，引导走正式申请流程。"""
+    def _cb() -> None:
+        text = str(st.session_state.get(f"ig_{anchor}") or "")
+        st.session_state[f"thr_hint_{anchor}"] = any(
+            w in text for w in THRESHOLD_HINT_WORDS)
+    return _cb
+
+
 def _detail_body(card: dict, detail: dict, unit: str) -> None:
     card = detail.get("card") or card
     att = detail.get("attribution") or {}
@@ -315,6 +439,10 @@ def _detail_body(card: dict, detail: dict, unit: str) -> None:
     metric = detail.get("metric") or {}
     anchor = str(card["id"])
     status = str(card.get("status") or "待处理")
+    # Agent 工作台带来的依据草稿只对上一条异常生效，且可改可清空
+    _draft = st.session_state.get("agent_draft") or {}
+    if str(_draft.get("anomaly_id") or "") != anchor:
+        _draft = {}
 
     # ① 触发依据
     st.markdown("**触发依据**")
@@ -367,64 +495,181 @@ def _detail_body(card: dict, detail: dict, unit: str) -> None:
     else:
         st.caption(str(agg.get("说明") or "当前没有可用的候选人"))
 
-    # ⑧ 派给谁
-    st.markdown("**派给谁（可改成任何人）**")
+    # ⑧ 派给谁：主责单选 + 协同多选
+    # 为什么不是"一个 multiselect、第一位是主责"：multiselect 的返回顺序会随
+    # 取消再勾、默认值合并而变，靠它表示责任排序，迟早出现"系统记的主责
+    # 和店长以为的不是同一个人"。责任必须是独立字段，不是列表里的位置。
+    st.markdown("**派给谁**")
     cands = agg.get("候选人") or []
-    labels = {c.get("员工编号"): f'{c.get("员工编号")} · {c.get("岗位")}·{c.get("资质等级")}'
-                                  f'（{c.get("班次")}，建议分 {c.get("得分")}）'
-              for c in cands}
-    default = agg.get("首选") or (cands[0]["员工编号"] if cands else "")
-    c1, c2 = st.columns([3, 1])
+    rec_ids = {str(c.get("员工编号")) for c in cands}
+    # 全部人员（含当日休息的）：店长可以打电话把人叫回来，
+    # 所以不能只给"在岗"的——排班之外的人也是他的人。
+    staff_all = detail.get("all_staff") or []
+    suggest = [s for s in (detail.get("suggest_team") or []) if str(s.get("员工编号"))]
+    suggest_ids = [str(s["员工编号"]) for s in suggest]
+
+    labels: dict[str, str] = {}
+    for s in staff_all:
+        sid = str(s["员工编号"])
+        post, shift = str(s.get("岗位") or ""), str(s.get("班次") or "")
+        tail = f"{post}({shift})" if post and shift else (post or shift)
+        flags = []
+        if sid in rec_ids:
+            flags.append("⭐AI推荐")
+        if str(s.get("在岗状态") or "") not in ("", "在岗"):
+            flags.append(str(s.get("在岗状态")))
+        labels[sid] = (f'{s.get("姓名") or sid} - {tail}' if tail else str(s.get("姓名") or sid)) \
+            + (f" · {' · '.join(flags)}" if flags else "")
+
+    if suggest:
+        st.caption("AI 建议组合：" + "、".join(
+            f'{s.get("姓名") or s.get("员工编号")}（{s.get("岗位")} · {s.get("班次")}）'
+            for s in suggest)
+            + "。您可以根据实际情况自由增删；主责在左侧单独选择 —— "
+              "协同只协助，不背超时与考核。")
+    elif not labels:
+        st.caption("当日排班表里没有可用人员，无法指派。")
+
+    # 默认值只影响"打开页面时选中谁"，不限制店长改成任何人
+    default_lead = ""
+    if str(_draft.get("assignee") or "") in labels:
+        default_lead = str(_draft["assignee"])
+    elif suggest_ids and suggest_ids[0] in labels:
+        default_lead = suggest_ids[0]
+    elif labels:
+        default_lead = next((k for k in labels if k in rec_ids), list(labels)[0])
+
+    c1, c2 = st.columns([2, 3])
     with c1:
-        pick = st.selectbox("候选人", list(labels) or ["—"],
-                            index=(list(labels).index(default) if default in labels else 0),
-                            format_func=lambda k: labels.get(k, k),
-                            key=f"pick_{anchor}_{status}")
+        lead = st.selectbox(
+            "主责（对结果负责）", list(labels) or ["—"],
+            index=(list(labels).index(default_lead) if default_lead in labels else 0),
+            format_func=lambda k: labels.get(k, k), key=f"lead_{anchor}_{status}")
+    mate_opts = [k for k in labels if k != lead]
     with c2:
-        st.write("")
-        if st.button("指派", key=f"asg_{anchor}_{status}", **STRETCH,
-                     disabled=not labels or status.startswith(("已完成", "已忽略"))):
-            out, e = _write_guard(api.assign_anomaly, anchor, store, day, pick,
-                                  "", "", status)
+        mates = st.multiselect(
+            "协同（0~N 人，只协助）", mate_opts,
+            default=[k for k in suggest_ids[1:] if k in mate_opts],
+            format_func=lambda k: labels.get(k, k), key=f"mates_{anchor}_{status}")
+    mates = [m for m in mates if m != lead and m in labels]
+    team = ([lead] if lead in labels else []) + mates
+
+    if len(team) > 5:
+        st.warning("一次最多 5 人（1 主责 + 4 协同），已超出：请减少协同人数。")
+
+    # 绕过 AI 推荐必须留痕：这是"人的判断覆盖系统建议"的唯一证据。
+    # 只对**主责**要求理由 —— 协同每人都写一段，店长会放弃系统去微信喊人。
+    need_reason = lead in labels and lead not in rec_ids
+    reason_assign = ""
+    if need_reason:
+        st.warning(f"{labels.get(lead, lead)} 不在 AI 推荐名单里，派他做主责必须写明理由")
+        reason_assign = st.text_area(
+            "指派理由（必填）", key=f"ar_{anchor}_{lead}", height=72,
+            value=(_draft.get("assign_reason") or "") if _draft else "",
+            placeholder="例：该批次客诉涉及验配参数，只有他做过这批客户")
+
+    if st.button("指派", key=f"asg_{anchor}_{status}", **STRETCH,
+                 disabled=not team or len(team) > 5
+                 or status.startswith(("已完成", "已忽略"))):
+        if need_reason and len(reason_assign.strip()) < 4:
+            st.error("派给非 AI 推荐的主责必须写理由（至少 4 个字）")
+        else:
+            out, e = _write_guard(api.assign_anomaly, anchor, store, day, team,
+                                  "", reason_assign.strip(), status)
             if e:
                 st.error(e)
             else:
-                _flash(out, "success", f'{anchor} 已指派给 {out.get("owner")}')
+                _flash(out, "success",
+                       f'{anchor} 已指派：主责 {labels.get(lead, lead)}'
+                       + (f'，协同 {len(mates)} 人' if mates else "（无协同）")
+                       + "（完成后填写三栏复盘，提交即归档为已完成）")
 
     # ⑨ 当前状态卡 + 超时提醒
     info = detail.get("assign_info") or {}
     if status.startswith("已指派") and info:
         _status_card(info)
     elif status.startswith(("已完成", "已忽略")):
-        st.success(f"已关闭：{status} · {card.get('assignee') or ''} "
+        _who = info.get("team_text") or card.get("assignee_name") or card.get("assignee") or ""
+        st.success(f"已关闭：{status} · {_who} "
                    f"· {card.get('disposed_at') or ''}")
+        if status.startswith("已完成"):
+            _show_post_mortem(anchor)
 
     # ⑩ 操作按钮组
-    if not status.startswith(("已完成", "已忽略")):
-        st.markdown("**处理完成后，请确认结果：**")
+    # 状态机：待处理 →（指派）→ 已指派 →（三栏复盘 + 自我确认）→ 已完成
+    # 不做"员工上报 → 店长验收"双角色：没有外部工单系统时，再插一道验收
+    # 只是把同一个人在两个页面点两次；强制复盘才是真正的交付门槛。
+    closed = status.startswith(("已完成", "已忽略"))
+
+    if not closed:
+        st.markdown("**处理动作：**")
         b1, b2, b3 = st.columns(3)
-        if b1.button("✔ 已完成", key=f"done_{anchor}", **STRETCH):
-            out, e = _write_guard(api.dispose, anchor, store, day, "已完成",
-                                  "", "", "", status)
-            if e:
-                st.error(e)
-            else:
-                _flash(out, "success", f'{anchor} 已标记完成')
-        if b2.button("✖ 未完成，退回", key=f"back_{anchor}", **STRETCH):
-            reason = st.session_state.get(f"bk_{anchor}") or "未完成退回"
-            out, e = _write_guard(api.dispose, anchor, store, day, "退回",
-                                  "", "", reason, status)
-            if e:
-                st.error(e)
-            else:
-                _flash(out, "warning", f'{anchor} 已退回，回到待处理')
-        if b3.button("↩ 撤销本次指派", key=f"undo_{anchor}", **STRETCH):
-            out, e = _write_guard(api.dispose, anchor, store, day, "撤销指派",
-                                  "", "", "撤销指派", status)
-            if e:
-                st.error(e)
-            else:
-                _flash(out, "warning", f'{anchor} 指派已撤销')
+        if b1.button("✅ 确认完成", key=f"done_{anchor}", **STRETCH,
+                     help="确认完成后必须填写三栏结构化复盘，提交即归档并沉淀到经验库"):
+            st.session_state[f"pm_open_{anchor}"] = True
+        if b2.button("✖ 退回", key=f"back_{anchor}", **STRETCH):
+            st.session_state[f"bk_open_{anchor}"] = True
+        if b3.button("🚫 忽略 / 误报", key=f"ign_{anchor}", **STRETCH):
+            st.session_state[f"ig_open_{anchor}"] = True
+
+        if status.startswith("已指派"):
+            if st.button("↩ 撤销本次指派（回到待处理）", key=f"undo_{anchor}", **STRETCH):
+                out, e = _write_guard(api.dispose, anchor, store, day, "撤销指派",
+                                      "", "", "撤销指派", status)
+                if e:
+                    st.error(e)
+                else:
+                    _flash(out, "warning", f'{anchor} 指派已撤销')
+
+        # 退回 / 忽略都必须写理由：这两类动作等于放弃当前处置路径，
+        # 没有理由事后无法回答"为什么这条没人管了"。
+        if st.session_state.get(f"bk_open_{anchor}"):
+            bk = st.text_area("退回理由（必填）", key=f"bk_{anchor}", height=72,
+                              placeholder="例：该客户已改约到下周，当日无法处置")
+            if st.button("确认退回", key=f"bkok_{anchor}", **STRETCH):
+                if len((bk or "").strip()) < 4:
+                    st.error("退回必须写理由（至少 4 个字）")
+                else:
+                    out, e = _write_guard(api.dispose, anchor, store, day, "退回",
+                                          "", "", bk.strip(), status)
+                    if e:
+                        st.error(e)
+                    else:
+                        st.session_state.pop(f"bk_open_{anchor}", None)
+                        st.session_state["flash"] = ("warning", f'{anchor} 已退回，回到待处理')
+                        st.rerun()
+
+        if st.session_state.get(f"ig_open_{anchor}"):
+            if _draft.get("ignore_reason"):
+                st.caption(f'🧠 Agent 依据（可改）：{_draft["ignore_reason"]}')
+            ig = st.text_area("忽略理由（必填）", key=f"ig_{anchor}", height=72,
+                              value=(_draft.get("ignore_reason") or "") if _draft else "",
+                              placeholder="例：大促当日客流正常波动，规则阈值不适用",
+                              on_change=_make_ig_change(anchor))
+            if st.session_state.get(f"thr_hint_{anchor}"):
+                st.warning("理由里提到阈值问题？「忽略」只处理这一条，不会改变判定标准。"
+                           "请到「系统配置 → ① 阈值参数」正式发起申请，由总经理审批。")
+                if st.button("去发起阈值申请", key=f"thr_goto_{anchor}", **STRETCH):
+                    st.session_state["thr_apply_reason"] = st.session_state.get(
+                        f"ig_{anchor}", "")
+                    st.session_state["thr_apply_open"] = True
+                    st.session_state["thr_nav_pend"] = "settings"
+                    st.rerun()
+            if st.button("确认忽略", key=f"igok_{anchor}", **STRETCH):
+                if len((ig or "").strip()) < 4:
+                    st.error("忽略必须写理由（至少 4 个字）")
+                else:
+                    out, e = _write_guard(api.dispose, anchor, store, day, "已忽略",
+                                          "", "", ig.strip(), status)
+                    if e:
+                        st.error(e)
+                    else:
+                        st.session_state.pop(f"ig_open_{anchor}", None)
+                        st.session_state["flash"] = ("warning", f'{anchor} 已标记忽略')
+                        st.rerun()
+
+        if st.session_state.get(f"pm_open_{anchor}"):
+            _post_mortem_form(card, detail, status, anchor)
 
     # ⑪ 底部功能栏
     st.divider()
@@ -445,8 +690,11 @@ def _detail_body(card: dict, detail: dict, unit: str) -> None:
 
     f2, f3, f4 = st.columns(3)
     with f2:
-        if st.button("💬 追问 AI", key=f"ask_{anchor}", **STRETCH):
-            st.session_state[f"ask_open_{anchor}"] = True
+        if st.button("🧠 交给 Agent 分析", key=f"ask_{anchor}", **STRETCH,
+                     help="带本条异常的上下文跳转到 Agent 工作台；分析后把依据带回这里，由你确认执行"):
+            st.session_state["agent_focus_in"] = anchor
+            st.session_state["agent_nav_pend"] = "agent"
+            st.rerun()
     with f3:
         if st.button("📝 提交处理反馈", key=f"fb_{anchor}", **STRETCH):
             st.session_state[f"fb_open_{anchor}"] = True
@@ -458,22 +706,6 @@ def _detail_body(card: dict, detail: dict, unit: str) -> None:
             else:
                 (st.success if out.get("ok") else st.warning)(out.get("msg"))
                 st.code(out.get("preview") or "", language="text")
-
-    if st.session_state.get(f"ask_open_{anchor}"):
-        q = st.text_input("问点什么", key=f"q_{anchor}",
-                          placeholder="例：为什么判成投诉激增？会不会是数据延迟？")
-        # 按钮常驻（空输入时置灰）：让它"点一下才出现"会让人觉得卡住了
-        if st.button("发送", key=f"send_{anchor}", **STRETCH, disabled=not (q or "").strip()):
-            out, e = _guard(api.ask_anomaly, anchor, q.strip(), store, day, lookback)
-            if e:
-                # "没配模型"是配置状态，不是故障；用黄色提示，别拿红色吓人
-                (st.warning if "模型未配置" in str(e) else st.error)(e)
-            else:
-                st.info(out.get("answer") or "")
-                ms = out.get("latency_ms")
-                st.caption(f"由 {out.get('model') or '模型'} 回答"
-                           + (f" · {ms} ms" if ms else "")
-                           + "　模型只做解释，判定与阈值不受影响")
 
     if st.session_state.get(f"fb_open_{anchor}"):
         note = st.text_area("处理反馈", key=f"note_{anchor}",
@@ -491,11 +723,14 @@ def _detail_body(card: dict, detail: dict, unit: str) -> None:
     # ⑫ 下载
     all_items, _ = _guard(api.get_anomalies, store, day, lookback)
     rows = (all_items or {}).get("items") or [card]
-    csv_lines = ["异常编号,门店,日期,类型,严重度,规则,状态,处理人,触发依据"]
+    csv_lines = ["异常编号,门店,日期,类型,严重度,规则,状态,主责,协同,触发依据"]
     for it in rows:
+        _team = it.get("assignee_team") or []
         vals = [it.get("id"), it.get("store_id"), it.get("day"), it.get("type"),
                 it.get("severity"), it.get("rule_code"), it.get("status"),
-                it.get("assignee"), str(it.get("reason") or "").replace(",", "，")]
+                it.get("assignee_name") or it.get("assignee"),
+                "、".join(str(x) for x in _team[1:]),
+                str(it.get("reason") or "").replace(",", "，")]
         csv_lines.append(",".join('"' + str(v or "").replace('"', "'") + '"' for v in vals))
     st.download_button("⬇ 下载当日异常清单（CSV）",
                        "\n".join(csv_lines).encode("utf-8-sig"),
@@ -503,7 +738,7 @@ def _detail_body(card: dict, detail: dict, unit: str) -> None:
                        mime="text/csv", key=f"dl_{anchor}")
 
 
-def anomaly_card(card: dict, metrics_by_key: dict) -> None:
+def anomaly_card(card: dict, metrics_by_key: dict, expanded: bool = False) -> None:
     sev = str(card.get("severity") or "低")
     cls = SEV_CLS.get(sev, "low")
     meta = metrics_by_key.get(ANOMALY_TO_KEY.get(str(card.get("metric_key")), ""), {})
@@ -532,7 +767,7 @@ def anomaly_card(card: dict, metrics_by_key: dict) -> None:
         f'{status}</span></div></div>',
         unsafe_allow_html=True)
 
-    with st.expander("查看触发依据、归因与指派", expanded=False):
+    with st.expander("查看触发依据、归因与指派", expanded=expanded):
         detail, derr = _guard(api.get_anomaly_detail, card["id"], store, day, lookback)
         if derr:
             st.error(derr)
@@ -541,7 +776,7 @@ def anomaly_card(card: dict, metrics_by_key: dict) -> None:
 
 
 # ============================================================
-# 1) 今日异常
+# 1) 昨日异常（T-1：闭店汇总后才出数，晨会用）
 # ============================================================
 def page_today() -> None:
     stats, err = _guard(api.get_dashboard_stats, store, day, lookback)
@@ -563,9 +798,9 @@ def page_today() -> None:
     main_color = ("var(--v3-green)" if not items
                   else ("var(--v3-red)" if sev["高"] else "var(--v3-orange)"))
     cards = [
-        (len(items), "今日异常", main_color),
+        (len(items), "最新经营日异常", main_color),
         (sev["高"], "严重（需立即处理）", "var(--v3-red)" if sev["高"] else "var(--v3-gray)"),
-        (sev["中"], "关注（今天内看）", "var(--v3-orange)" if sev["中"] else "var(--v3-gray)"),
+        (sev["中"], "关注（今日内看）", "var(--v3-orange)" if sev["中"] else "var(--v3-gray)"),
         (sev["低"], "观察（暂不用管）", "var(--v3-blue)" if sev["低"] else "var(--v3-gray)"),
     ]
     cards_html = "".join(
@@ -580,7 +815,7 @@ def page_today() -> None:
         f'<div class="v3-tip">{stats.get("tip", "")}</div>',
         unsafe_allow_html=True)
 
-    if st.toggle("📊 看今日四项指标", value=False, key="show_metric_detail"):
+    if st.toggle("📊 看该经营日四项指标", value=False, key="show_metric_detail"):
         cols = st.columns(len(metrics) or 1)
         for col, m in zip(cols, metrics):
             with col:
@@ -589,6 +824,26 @@ def page_today() -> None:
 
     if not items:
         st.stop()
+
+    # 深链定位：从飞书卡片点进来时，只展示被点的那一条并直接展开详情，
+    # 其他异常折叠在下面 —— 否则用户还得在列表里找"我刚才点的是哪条"。
+    _focus = st.session_state.get("focus_anomaly")
+    if _focus:
+        _hit = next((x for x in items if str(x.get("id")) == _focus), None)
+        if _hit is None:
+            st.warning(f"链接里的 {_focus} 不在当前「{store} · {cn_date(day)}」下，"
+                       "可能已被处置或换了经营日。下面显示当前全部异常。")
+            st.session_state.pop("focus_anomaly", None)
+        else:
+            c1, c2 = st.columns([4, 1])
+            with c1:
+                st.markdown(f"🔗 **来自飞书卡片：{_focus}**")
+            with c2:
+                if st.button("显示全部异常", key="focus_clear", **STRETCH):
+                    st.session_state.pop("focus_anomaly", None)
+                    st.rerun()
+            anomaly_card(_hit, by_key, expanded=True)
+            st.stop()
     for it in items:
         anomaly_card(it, by_key)
 
@@ -637,7 +892,7 @@ def page_week() -> None:
             st.markdown(f"**{t['规则']}** · 误报率 {t['误报率']} · 样本 {t['样本']}")
             st.caption(f"建议：{t['建议']}　依据：{t['依据']}")
         with c2:
-            st.caption("去「系统配置 → ①」提交具体数值")
+            st.caption("店长：去「系统配置 → ①」发起申请　总经理：审批时决定数值")
 
 
 # ============================================================
@@ -727,45 +982,70 @@ def page_review() -> None:
             st.markdown(f"**{t['规则']}**（{t['rule_code']}）· 误报率 {t['误报率']} · 样本 {t['样本']}")
             st.caption(f"建议：{t['建议']}　依据：{t['依据']}")
         with c2:
-            st.caption("去「系统配置 → ①」提交具体数值")
+            st.caption("店长：去「系统配置 → ①」发起申请　总经理：审批时决定数值")
 
     st.divider()
-    st.markdown("**③ 待审批的阈值变更**")
-    _pend = [a for a in data.get("approvals") or [] if a.get("status") == "pending"]
-    if not _pend:
-        st.caption("没有待审批的变更。在「系统配置 → ① 阈值参数」里提交。")
-    for _a in _pend:
-        _c1, _c2, _c3 = st.columns([3, 1, 1])
-        with _c1:
-            st.markdown(f'**#{_a["approval_id"]}**　{_a.get("store_id")} · '
-                        f'`{_a.get("param_key")}` → **{_a.get("new_value")}**')
-            st.caption(f'提交人 {_a.get("submitted_by")} · {_a.get("submitted_at")}'
-                       f'　{_a.get("note") or ""}')
-        with _c2:
-            if st.button("✅ 批准", key=f'apv_ok_{_a["approval_id"]}', **STRETCH):
-                out, perr = _guard(api.submit_human_review, "threshold", "approve",
-                                   who["email"], "人审批准", None, "", _a["approval_id"])
-                if perr:
-                    st.error(perr)
+    st.markdown("**③ 待审批的阈值申请（店长提交）**")
+    st.caption("这里只做决策：总部按申请方向一键通过或驳回，系统自动调参；"
+               "要手动微调数值请去「系统配置」。")
+    can_decide = bool(data.get("can_decide_threshold"))
+    applies = [a for a in data.get("threshold_applies") or []
+               if a.get("status") == "待审批"]
+    if not applies:
+        st.caption("没有待审批的阈值申请。店长可在「系统配置 → ① 阈值参数」发起。")
+    for a in applies:
+        plan = a.get("default_plan") or {}
+        agree = ("同意放宽" if a.get("direction") == "放宽报警线"
+                 else ("同意收紧" if a.get("direction") == "收紧报警线" else "同意调整"))
+        c1, c2, c3 = st.columns([5, 1, 1])
+        with c1:
+            st.markdown(
+                f'**#{a["apply_id"]}**　{a.get("store_id")} · {a.get("applicant")}'
+                f' · {a.get("created_at") or ""}')
+            st.markdown(f'业务理由：{a.get("reason") or "—"}')
+            st.caption(f'申请方向：{a.get("direction") or "—"}'
+                       f'　→　系统默认动作：**{plan.get("description") or "—"}**')
+        with c2:
+            if st.button(agree, key=f"thr_yes_{a['apply_id']}", type="primary",
+                         **STRETCH, disabled=not can_decide,
+                         help=None if can_decide else "只有总部可以审批阈值申请"):
+                out, e = _guard(api.decide_threshold_apply, a["apply_id"], "approve",
+                                "", None, "按申请方向自动调参", who["email"])
+                if e:
+                    st.error(e)
                 else:
-                    st.session_state["flash"] = ("success", out.get("msg", "已生效"))
+                    st.session_state["flash"] = ("success", out.get("msg", "已通过"))
                     st.rerun()
-        with _c3:
-            if st.button("🚫 驳回", key=f'apv_no_{_a["approval_id"]}', **STRETCH):
-                out, perr = _guard(api.submit_human_review, "threshold", "reject",
-                                   who["email"], "人审驳回", None, "", _a["approval_id"])
-                if perr:
-                    st.error(perr)
+        with c3:
+            if st.button("驳回", key=f"thr_no_{a['apply_id']}", **STRETCH,
+                         disabled=not can_decide):
+                out, e = _guard(api.decide_threshold_apply, a["apply_id"], "reject",
+                                "", None, "申请驳回", who["email"])
+                if e:
+                    st.error(e)
                 else:
-                    st.session_state["flash"] = ("success", out.get("msg", "已驳回"))
+                    st.session_state["flash"] = ("warning", out.get("msg", "已驳回"))
                     st.rerun()
+    if not can_decide:
+        st.caption("你是店长：只能查看申请状态；总部在这里一键决策。")
 
     st.divider()
     st.markdown("**④ 审批记录**")
-    apv = data.get("approvals") or []
-    if not apv:
-        st.caption("暂无审批记录。")
+    done_applies = [a for a in data.get("threshold_applies") or []
+                    if a.get("status") != "待审批"]
+    if done_applies:
+        st.dataframe([{"申请号": a["apply_id"], "门店": a.get("store_id"),
+                       "申请人": a.get("applicant"), "业务理由": a.get("reason"),
+                       "方向": a.get("direction"), "状态": a.get("status"),
+                       "审批人": a.get("decided_by"), "参数": a.get("param_key"),
+                       "生效值": a.get("new_value"), "审批备注": a.get("approval_note"),
+                       "时间": a.get("decided_at")}
+                      for a in done_applies], hide_index=True, **STRETCH)
     else:
+        st.caption("暂无阈值申请处理记录。")
+    apv = data.get("approvals") or []
+    if apv:
+        st.caption("旧版变更单记录：")
         st.dataframe([{"编号": a["approval_id"], "规则": a.get("rules"), "版本": a.get("version"),
                        "状态": a.get("status"), "提交人": a.get("submitted_by"),
                        "时间": a.get("submitted_at"), "说明": a.get("note")}
@@ -783,12 +1063,14 @@ def page_fb() -> None:
         st.error(err)
         return
     if not rows:
-        st.info("还没有记录。在「今日异常」的详情里提交第一条处置。")
+        st.info("还没有记录。在「昨日异常」的详情里提交第一条处置。")
         return
 
     st.dataframe([{"时间": r.get("at"), "异常编号": r.get("anomaly_id"),
                    "日期": r.get("biz_date"), "动作": r.get("action"),
-                   "处理人": r.get("owner"), "状态": f"{r.get('status_before')} → {r.get('status_after')}",
+                   "主责": r.get("owner_name") or r.get("owner"),
+                   "协同": "、".join(x for x in (r.get("team") or [])[1:]),
+                   "状态": f"{r.get('status_before')} → {r.get('status_after')}",
                    "理由": r.get("reason")} for r in rows], hide_index=True, **STRETCH)
     c1, c2, c3 = st.columns(3)
     c1.metric("记录总数", len(rows))
@@ -848,7 +1130,8 @@ def page_health() -> None:
         st.caption("暂无留痕。")
     else:
         st.dataframe([{"时间": r.get("at"), "异常": r.get("anomaly_id"),
-                       "动作": r.get("action"), "处理人": r.get("owner"),
+                       "动作": r.get("action"),
+                       "主责": r.get("owner_name") or r.get("owner"),
                        "变更": f"{r.get('status_before')} → {r.get('status_after')}"}
                       for r in rows], hide_index=True, **STRETCH)
 
@@ -888,36 +1171,64 @@ def page_settings() -> None:
 
     t1, t2, t3, t4 = st.tabs(["① 阈值参数", "② 门店与规则", "③ 数据上传", "④ AI 引擎"])
 
-    # ---- ① 阈值：提交变更，不当场写库 ----
+    # ---- ① 阈值：总部主动调参（整页一次保存）；店长只读+申请 ----
     with t1:
-        st.caption("改阈值不直接写库：提交后进入「人审表」待审，**批准那一刻才生效**。"
-                   "这是为了让「判定标准变了」这件事有人签字。")
-        scope = st.radio("作用范围", ["本店覆盖", "全局默认"], horizontal=True, key="param_scope")
-        target = store if scope == "本店覆盖" else "DEFAULT"
-        meta = pdata.get("meta") or {}
-        eff = pdata.get("effective") or {}
-        if target == store:
-            st.caption(f"本店覆盖只影响 {store}，其余门店继续继承 DEFAULT。")
+        can_set = bool(pdata.get("can_set"))
+        if can_set:
+            st.caption("这里是总部的**主动调参**面板：选门店 → 改参数 → 一次保存立即生效。"
+                       "店长提交的申请请到「人审表」处理。")
+        else:
+            st.info("你是店长：参数只读。要调整请发起申请并写清业务理由；"
+                    "总部在人审表按申请方向自动调参。")
 
-        cols = st.columns(3)
-        for i, (k, m) in enumerate(meta.items()):
-            with cols[i % 3]:
-                cur = eff.get(k)
-                lo, hi = float(m["min"]), float(m["max"])
-                step = 0.0001 if hi <= 0.5 else 0.1
-                fmt = "%.4f" if hi <= 0.5 else ("%.0f" if hi >= 50 else "%.2f")
-                val = st.number_input(
-                    f'{m["label"]}（{m["unit"] or "值"}）', min_value=lo, max_value=hi,
-                    value=float(cur) if cur is not None else lo,
-                    step=step, key=f"p_{target}_{k}", format=fmt)
-                if st.button("提交变更", key=f"psub_{target}_{k}", **STRETCH):
-                    out, e = _guard(api.submit_param_change, k, val, target,
-                                    "页面提交", who["email"])
-                    if e:
-                        st.error(e)
-                    else:
-                        st.session_state["flash"] = ("success", out.get("msg", "已提交"))
-                        st.rerun()
+        # 门店选择：总部可切换；店长置灰并锁定本店
+        all_stores = pdata.get("stores") or [store]
+        if can_set:
+            cfg_store = st.selectbox("选择配置的门店", all_stores, key="cfg_store")
+        else:
+            cfg_store = st.selectbox("选择配置的门店", all_stores,
+                                     disabled=True, key="cfg_store_ro")
+
+        scope = st.radio("作用范围", ["本店覆盖", "全局默认"], horizontal=True,
+                         key="param_scope", disabled=not can_set)
+        target = "DEFAULT" if scope == "全局默认" else cfg_store
+        # 切换门店或作用范围后，生效值必须重新拉，不能沿用侧边栏那一份
+        if target == store:
+            cfg_data = pdata
+        else:
+            cfg_data, cerr = _guard(api.get_params, target)
+            if cerr:
+                st.error(cerr)
+                st.stop()
+        meta = cfg_data.get("meta") or {}
+        eff = cfg_data.get("effective") or {}
+        if target != "DEFAULT":
+            st.caption(f"当前只影响 {target}；未覆盖的门店继承 DEFAULT。")
+
+        # 7 个参数统一包在一个 form 里，底部只有一个提交按钮
+        with st.form(f"thr_form_{target}", border=True):
+            cols = st.columns(3)
+            values: dict[str, float] = {}
+            for i, (k, m) in enumerate(meta.items()):
+                with cols[i % 3]:
+                    cur = eff.get(k)
+                    lo, hi = float(m["min"]), float(m["max"])
+                    step = 0.0001 if hi <= 0.5 else 0.1
+                    fmt = "%.4f" if hi <= 0.5 else ("%.0f" if hi >= 50 else "%.2f")
+                    values[k] = st.number_input(
+                        f'{m["label"]}（{m["unit"] or "值"}）', min_value=lo, max_value=hi,
+                        value=float(cur) if cur is not None else lo,
+                        step=step, format=fmt, disabled=not can_set,
+                        help=None if can_set else "只读：店长无权直接设置参数，请发起申请")
+            saved = (st.form_submit_button("保存并应用全部配置", type="primary", **STRETCH)
+                     if can_set else False)
+        if saved:
+            out, e = _guard(api.bulk_param_change, target, values, "总部整页保存")
+            if e:
+                st.error(e)
+            else:
+                st.session_state["flash"] = ("success", out.get("msg", "已保存"))
+                st.rerun()
 
         st.markdown("**当前生效值**")
         st.dataframe([{"参数": (meta.get(k) or {}).get("label", k), "键": k,
@@ -925,13 +1236,49 @@ def page_settings() -> None:
                       for k, v in eff.items()], hide_index=True, **STRETCH)
 
         st.markdown("**门店差异（只存与 DEFAULT 不同的）**")
-        ov = [o for o in pdata.get("overrides") or [] if o["store_id"] != "DEFAULT"]
+        ov = [o for o in cfg_data.get("overrides") or [] if o["store_id"] != "DEFAULT"]
         if ov:
             st.dataframe([{"门店": o["store_id"], "参数": o["param_key"], "值": o["param_value"],
                            "修改人": o.get("updated_by"), "时间": o.get("updated_at")}
                           for o in ov], hide_index=True, **STRETCH)
         else:
             st.caption("所有门店都用全局默认值。")
+
+        if not can_set:
+            st.divider()
+            st.markdown("**📝 申请调整阈值**")
+            # 注意：按钮 key 不能和要写的 session_state key 同名，
+            # 否则 Streamlit 会抛 WidgetAlreadyInstantiatedError（踩过一次）
+            if st.button("申请调整阈值", key="thr_apply_open_btn", type="primary", **STRETCH):
+                st.session_state["thr_apply_open"] = True
+            if st.session_state.get("thr_apply_open"):
+                with st.form("thr_apply_form", border=True):
+                    reason = st.text_area(
+                        "申请调整的原因（必填）", height=100,
+                        value=st.session_state.get("thr_apply_reason", ""),
+                        placeholder="如：本周连续出现误报，当前阈值过严，导致店长疲于应付")
+                    direction = st.selectbox("希望调整的方向（可选）", THRESHOLD_DIRECTIONS)
+                    cc1, cc2 = st.columns([2, 1])
+                    sent = cc1.form_submit_button("提交申请", type="primary", **STRETCH)
+                    cancelled = cc2.form_submit_button("取消", **STRETCH)
+                if cancelled:
+                    st.session_state["thr_apply_open"] = False
+                    st.rerun()
+                if sent:
+                    if len((reason or "").strip()) < 4:
+                        st.error("请填写申请原因（至少 4 个字），审批人需要据此判断。")
+                    else:
+                        out, e = _guard(api.submit_threshold_apply, store,
+                                        reason.strip(), direction)
+                        if e:
+                            st.error(e)
+                        else:
+                            st.session_state["thr_apply_open"] = False
+                            st.session_state.pop("thr_apply_reason", None)
+                            st.session_state["flash"] = (
+                                "success", out.get("msg", "已提交申请"))
+                            st.rerun()
+            st.caption("申请里不填数值——改哪个参数、改成多少，由总经理审批时决定。")
 
     # ---- ② 门店与规则 ----
     with t2:
@@ -997,10 +1344,16 @@ def page_settings() -> None:
             model = c2.text_input("模型", value=cfg.get("model") or "deepseek-chat")
             base_url = st.text_input("Base URL",
                                      value=cfg.get("base_url") or "https://api.deepseek.com/v1")
+            key_locked = bool(cfg.get("locked"))
             api_key = st.text_input(
-                "API Key", type="password",
-                placeholder=("已配置 " + (cfg.get("key_mask") or "")) if cfg.get("has_key")
-                else "sk-...（留空则保留原值）")
+                "API Key", type="password", disabled=key_locked,
+                placeholder=("由服务器环境变量管理 " + (cfg.get("key_mask") or ""))
+                if key_locked else
+                (("已配置 " + (cfg.get("key_mask") or "")) if cfg.get("has_key")
+                 else "sk-...（留空则保留原值）"))
+            if key_locked:
+                st.caption("🔒 Key 由服务器运维设置，网页不能覆盖；要换 Key 请在服务器执行 "
+                           "`bash deploy/linux/set_llm_key.sh`，脚本会自动重启服务。")
             enabled = st.checkbox("启用模型归因", value=bool(cfg.get("enabled")))
             b1, b2 = st.columns(2)
             if b1.button("保存配置", type="primary", **STRETCH):
@@ -1021,58 +1374,186 @@ def page_settings() -> None:
                     st.error(f'连接失败：{out.get("msg")}')
             st.caption(f'当前：{"已配置 " + (cfg.get("key_mask") or "") if cfg.get("has_key") else "未配置 Key"}'
                        f' · 可用：{cfg.get("usable")}'
-                       + ("　（Key 来自环境变量 SENTINEL_LLM_KEY）" if cfg.get("from_env") else ""))
-            st.info("多人部署时不要用界面保存 Key：改用环境变量 SENTINEL_LLM_KEY，"
-                    "界面只显示掩码，任何角色都读不到明文。")
+                       + ("　（Key 来源：服务器环境变量）" if cfg.get("from_env")
+                          else ("　（Key 来源：网页配置，存于 data/sentinel.db）"
+                                if cfg.get("has_key") else "")))
+            st.info("两种配置方式：① 网页保存 → 写入 data/sentinel.db，重启不丢，"
+                    "备份 data 目录即可；② 服务器设 SENTINEL_LLM_KEY（见 "
+                    "deploy/linux/set_llm_key.sh）→ 运维锁定，优先级更高，网页只能看到掩码。"
+                    "两种方式下页面都不会回显明文 Key。")
+
+            st.divider()
+            st.markdown("**📚 经验库（模块三）**")
+            rag, rerr = _guard(api.rag_search, "", 1)
+            if rerr:
+                st.caption(f"经验库状态读取失败：{rerr}")
+            else:
+                st.caption(f'已沉淀 {rag.get("count", 0)} 条复盘 · '
+                           f'检索后端 {rag.get("backend") or "—"}')
+                st.caption(f'目录：{rag.get("dir") or "—"}')
+            if st.button("🔄 重建经验库索引", **STRETCH,
+                         help="补齐未向量化的复盘，已入库的按库里最新内容覆盖；只有总部可操作"):
+                out, e = _guard(api.rag_reindex)
+                if e:
+                    st.error(e)
+                else:
+                    st.success(out.get("msg") or "已重建")
+                    st.rerun()
 
 
 # ============================================================
 # 9) Agent 工作台
 # ============================================================
+def _rule_answer(briefing: dict, question: str) -> str:
+    """无模型 Key 时的降级回答：只讲已有事实，不编结论。"""
+    card = briefing.get("card") or {}
+    dr = briefing.get("draft") or {}
+    att = briefing.get("attribution") or {}
+    ev = briefing.get("evidence") or []
+    parts = [
+        f'这条异常是「{card.get("type") or "—"}」（{card.get("severity") or "—"}），'
+        f'触发依据：{card.get("reason") or "—"}。',
+        f'规则归因：{att.get("归因") or "—"}（置信度 {att.get("置信度") or "—"}）。',
+    ]
+    if dr.get("assignee"):
+        _nm = dr.get("assign_name") or dr["assignee"]
+        parts.append(f'建议主责 {_nm}：{dr.get("assign_reason") or "依据岗位与在岗情况"}。')
+        if dr.get("team_text"):
+            parts.append(f'建议组合 {dr["team_text"]}（可改）。')
+    if dr.get("suspected_false_positive"):
+        parts.append(dr.get("ignore_reason") or "")
+    if ev:
+        parts.append(f'历史上有 {len(ev)} 条相似复盘，最近一条：'
+                     + str((ev[0].get("text") or "")[:120]))
+    if any(w in question for w in ("阈值", "误报", "误报率")):
+        parts.append("如果判断是阈值问题，可在异常详情里忽略并写明理由，"
+                     "系统会提示走正式的阈值申请流程。")
+    return "\n\n".join(p for p in parts if p)
+
+
 def page_agent() -> None:
-    data, err = _guard(api.get_anomalies, store, day, lookback)
+    """Agent 工作台：唯一的分析入口，只产出依据，不做任何写操作。"""
+    st.caption("这里只做分析：问问题、查历史经验、生成判断依据。"
+               "派单、处置、复盘仍在「昨日异常」详情页完成。")
+
+    # 门店权限：总经理可跨店分析，店长锁定本店（后端同样会校验）
+    visible_stores = who.get("stores") or [store]
+    if len(visible_stores) > 1:
+        a_store = st.selectbox("分析门店", visible_stores, key="agent_store_sel")
+    else:
+        a_store = visible_stores[0]
+        st.caption(f"分析门店：{a_store}（店长只能分析本店）")
+
+    data, err = _guard(api.get_anomalies, a_store, day, lookback)
     if err:
         st.error(err)
         return
-    metrics = [{**METRIC_DEFAULTS, **m} for m in data.get("metrics", [])]
-    items = data.get("items", [])
+    items = data.get("items") or []
+    if not items:
+        st.info("该经营日没有异常，暂时没有可分析的对象。")
+        return
 
-    left, right = st.columns([1.7, 1], gap="medium")
+    ids = [str(it["id"]) for it in items]
+    want = (st.session_state.pop("agent_focus_in", None)
+            or st.session_state.get("agent_focus") or ids[0])
+    focus = st.selectbox(
+        "当前分析对象", ids,
+        index=ids.index(want) if want in ids else 0,
+        key="agent_focus_sel",
+        format_func=lambda i: f'{i} · {next((x.get("type") for x in items if str(x.get("id")) == i), "")}')
+    st.session_state["agent_focus"] = focus
+
+    briefing, berr = _guard(api.get_agent_briefing, focus, a_store, day, lookback)
+    if berr:
+        st.error(berr)
+        st.stop()
+
+    left, right = st.columns([1.6, 1], gap="medium")
     with left:
         st.markdown("**和 Agent 对话**")
-        st.info("对话接口在后端还没迁（需要 agent_runtime + 工具层）。"
-                "下面是这一页最终的布局形态，右栏数据已经是真实的。")
-        st.markdown(
-            '<div style="border:1px solid var(--v3-line);border-radius:var(--v3-radius);'
-            'padding:14px;min-height:180px;background:var(--v3-card);color:var(--v3-sub);'
-            'font-size:13px;">'
-            "🔧 <b>data_health</b>　🟢 5 张核心表齐全<br>"
-            "🔧 <b>get_metrics</b>　四项指标已算<br>"
-            "🔧 <b>list_anomalies</b>　当前 1 条待处置<br>"
-            "📋 <b>给出结论</b>　等待对话接口接入"
-            "</div>", unsafe_allow_html=True)
-        st.text_input("问点什么…", placeholder="接入后可用：S01 这周比上周好还是差？",
-                      disabled=True, key="agent_q")
+        msgs = st.session_state.setdefault("agent_msgs", [])
+        for m in msgs:
+            if m.get("focus") != focus:
+                continue
+            with st.chat_message(m["role"]):
+                st.markdown(m["content"])
+                if m.get("refs"):
+                    with st.expander(f"参考历史复盘（{len(m['refs'])} 条）", expanded=False):
+                        for r in m["refs"]:
+                            md = r.get("metadata") or {}
+                            st.caption(
+                                f'{md.get("store_id") or "—"} · {md.get("biz_date") or "—"} · '
+                                f'{md.get("title") or "复盘"} · 匹配度 {r.get("similarity")}')
+        q = st.chat_input("问点什么…（例：这条为什么判成异常？该派给谁？）", key="agent_chat")
+        if q:
+            msgs.append({"role": "user", "content": q, "focus": focus})
+            with st.chat_message("user"):
+                st.markdown(q)
+            with st.chat_message("assistant"):
+                out, e = _guard(api.ask_anomaly, focus, q, a_store, day, lookback)
+                if e and "模型未配置" in str(e):
+                    answer = _rule_answer(briefing, q)
+                    refs = briefing.get("evidence") or []
+                    engine = "规则引擎 + 历史复盘"
+                    st.info("模型未配置，以下由规则引擎依据已有事实生成（非模型回答）")
+                elif e:
+                    st.error(e)
+                    answer, refs, engine = "", [], ""
+                else:
+                    answer = out.get("answer") or ""
+                    refs = out.get("references") or []
+                    engine = f'模型 {out.get("model") or ""}'
+                if answer:
+                    st.markdown(answer)
+                    st.caption(f"依据来源：{engine}"
+                               + (f" · 引用 {len(refs)} 条历史复盘" if refs else ""))
+                    msgs.append({"role": "assistant", "content": answer, "refs": refs,
+                                 "focus": focus, "engine": engine})
 
     with right:
-        st.markdown("**待你确认**")
-        if not items:
-            st.caption("今天没有异常。")
-        for it in items[:5]:
-            st.markdown(
-                f'<div style="border:1px solid var(--v3-line);border-radius:8px;'
-                f'padding:8px 10px;margin-bottom:6px;font-size:13px;">'
-                f'<b>{it.get("type")}</b>（{it.get("severity")}）'
-                f'<div style="color:var(--v3-sub);font-size:12px;">'
-                f'{it.get("id")} · {it.get("status")}</div></div>',
-                unsafe_allow_html=True)
-        st.markdown("**今日结果**")
-        st.dataframe([{"指标": m.get("label"),
-                       "值": fmt_value(m.get("value"), m.get("unit", "")),
-                       "偏离σ": "—" if m.get("z") is None else f"{m['z']:+.2f}"}
-                      for m in metrics], hide_index=True, **STRETCH)
-        st.markdown("**收件箱**")
-        st.caption("　".join(f"{k} {v}" for k, v in boot.get("rows", {}).items()))
+        st.markdown("**本次分析依据**")
+        card = briefing.get("card") or {}
+        st.caption(f'{focus} · {card.get("type") or "—"} · {card.get("severity") or "—"} · '
+                   f'{card.get("status") or "—"}')
+        dr = briefing.get("draft") or {}
+        if dr.get("assignee"):
+            st.markdown(f'建议主责：**{dr.get("assign_name") or dr["assignee"]}**')
+            if dr.get("team_text"):
+                st.caption(dr["team_text"])
+            st.caption(dr.get("assign_reason") or "")
+        att = briefing.get("attribution") or {}
+        if att.get("归因"):
+            st.caption(f'规则归因：{att["归因"]}（置信度 {att.get("置信度") or "—"}）')
+        if dr.get("suspected_false_positive"):
+            st.warning(dr.get("ignore_reason") or "依据不足，建议复核是否误报")
+        ev = briefing.get("evidence") or []
+        if ev:
+            with st.expander(f"历史复盘（{len(ev)} 条）", expanded=False):
+                for x in ev:
+                    md = x.get("metadata") or {}
+                    st.caption("　".join(filter(None, [
+                        md.get("store_id"), md.get("biz_date"), md.get("title"),
+                        f'匹配度 {x.get("similarity")}'])))
+                    st.caption(str(x.get("text") or "")[:120])
+        if st.button("去异常页确认依据", key="agent_go_detail", type="primary", **STRETCH,
+                     help="把依据带到异常页表单，由你确认后执行；本页不做任何写操作"):
+            # 清掉旧的同名输入 key，让新草稿能覆盖
+            st.session_state.pop(f"ig_{focus}", None)
+            st.session_state["agent_draft"] = {"anomaly_id": focus, **dr}
+            st.session_state["agent_nav_pend"] = "today"
+            st.session_state["focus_anomaly"] = focus
+            # 总经理可能分析的是别店：跳回前把侧边栏门店同步过去
+            # 用 pending 通道，避免写已实例化的 store widget key
+            st.session_state["agent_store_pend"] = a_store
+            st.rerun()
+        st.markdown("**执行轨迹**")
+        trail = briefing.get("trail") or []
+        if not trail:
+            st.caption("还没有处置记录。")
+        for t in trail:
+            st.caption(f'{str(t.get("at") or "")[:16]}　{t.get("action") or "—"}　'
+                       f'{t.get("owner") or "—"}　`{t.get("status_before") or "—"} → '
+                       f'{t.get("status_after") or "—"}`')
 
 
 ROUTES = {

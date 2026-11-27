@@ -146,16 +146,18 @@ def get_health() -> dict:
 
 
 # ---------------- 写接口（不缓存，成功后清读缓存） ----------------
-def assign_anomaly(anomaly_id: str, store: str, day: str, assignee: str,
+def assign_anomaly(anomaly_id: str, store: str, day: str, assignees: list[str],
                    role: str = "", reason: str = "", expected: str = "") -> dict:
-    """expected = 页面渲染时看到的状态。
+    """assignees 是处理组：**第一位=主责**，其余为协同。
 
+    expected = 页面渲染时看到的状态。
     带上它就是乐观锁：两个人同时操作时，后提交的一方会拿到 409，
     而不是把对方刚做的处置悄悄覆盖掉。
     """
     out = _call("POST", f"/api/anomalies/{anomaly_id}/assign",
                 params=_q(store=store, day=day),
-                payload={"assignee": assignee, "role": role, "reason": reason,
+                payload={"assignees": [str(x) for x in assignees if str(x).strip()],
+                         "role": role, "reason": reason,
                          "expected_status": expected or None})
     clear_cache()
     return out
@@ -217,6 +219,43 @@ def submit_param_change(param_key: str, new_value: float, store_id: str,
     return out
 
 
+def bulk_param_change(store_id: str, values: dict[str, float],
+                      reason: str = "") -> dict:
+    """整页保存：7 个参数一次提交、全部校验通过才写库。"""
+    out = _call("POST", "/api/params/bulk", payload={
+        "store_id": store_id, "values": values, "reason": reason})
+    clear_cache()
+    return out
+
+
+# ---------------- 阈值调整申请（店长申请 / 总经理审批） ----------------
+def submit_threshold_apply(store_id: str, reason: str,
+                           direction: str = "调整其他参数") -> dict:
+    """店长只提业务理由和方向，参数数值一律不提交。"""
+    out = _call("POST", "/api/threshold/apply", payload={
+        "store_id": store_id, "reason": reason, "direction": direction})
+    clear_cache()
+    return out
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def list_threshold_apply(limit: int = 50) -> dict:
+    return _call("GET", "/api/threshold/apply", params=_q(limit=limit))
+
+
+def decide_threshold_apply(apply_id: int, decision: str, param_key: str = "",
+                           new_value: float | None = None, note: str = "",
+                           operator: str = "") -> dict:
+    """总经理审批。approve 必须带 param_key + new_value，由审批人现场决定。"""
+    payload = {"decision": decision, "param_key": param_key,
+               "note": note, "operator": operator}
+    if new_value is not None:
+        payload["new_value"] = float(new_value)
+    out = _call("POST", f"/api/threshold/apply/{apply_id}/decide", payload=payload)
+    clear_cache()
+    return out
+
+
 # ---------------- 上传 ----------------
 @st.cache_data(ttl=600, show_spinner=False)
 def get_upload_spec() -> dict:
@@ -270,8 +309,83 @@ def ask_anomaly(anomaly_id: str, question: str, store: str, day: str,
                  payload={"question": question})
 
 
+@st.cache_data(ttl=30, show_spinner=False)
+def get_agent_briefing(anomaly_id: str, store: str, day: str,
+                       lookback: int) -> dict:
+    """Agent 工作台的决策依据草稿：推荐人、理由、历史复盘、执行轨迹。"""
+    return _call("GET", f"/api/agent/briefing/{anomaly_id}",
+                 params=_q(store=store, day=day, lookback=lookback))
+
+
 def push_anomaly(anomaly_id: str, store: str, day: str,
                  lookback: int) -> dict:
     """推送飞书：后端没配 Webhook 时返回 configured=False + 文案。"""
     return _call("POST", f"/api/anomalies/{anomaly_id}/push",
                  params=_q(store=store, day=day, lookback=lookback))
+
+
+# ---------------- 结构化复盘（模块二） ----------------
+@st.cache_data(ttl=30, show_spinner=False)
+def get_post_mortem(anomaly_id: str) -> dict:
+    """查已有复盘。没有时返回 {"exists": False}，不是异常。"""
+    return _call("GET", f"/api/post_mortem/{anomaly_id}")
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def list_post_mortem(limit: int = 20, store: str | None = None) -> dict:
+    return _call("GET", "/api/post_mortem", params=_q(limit=limit, store=store))
+
+
+def submit_post_mortem(anomaly_id: str, store: str, day: str,
+                       phenomenon: str, root_cause: str, fix_action: str,
+                       expected: str = "", **extra) -> dict:
+    """提交复盘 + 标记完成（一次调用，后端同事务）。
+
+    expected 是乐观锁，语义同 dispose：对不上会 409，页面走"提示 + 刷新"。
+    extra 可带 metric_key / severity / rule_code / title 做检索特征快照。
+    """
+    payload = {"anomaly_id": anomaly_id, "store_id": store, "biz_date": day,
+               "phenomenon": phenomenon, "root_cause": root_cause,
+               "fix_action": fix_action, "expected_status": expected or None}
+    payload.update({k: v for k, v in extra.items() if v})
+    out = _call("POST", "/api/post_mortem", payload=payload)
+    clear_cache()
+    return out
+
+
+def complete_anomaly(anomaly_id: str, store: str, day: str,
+                     symptom: str, root_cause: str, solution: str,
+                     expected: str = "", **extra) -> dict:
+    """确认完成 + 强制归档（一次请求）。
+
+    后端在同一事务里置「已完成」、写 post_mortem，提交后再进向量库——
+    所以这个调用成功 = 状态已改且经验已沉淀，不存在"完成了但没归档"。
+    """
+    payload = {"store_id": store, "biz_date": day,
+               "symptom": symptom, "root_cause": root_cause, "solution": solution,
+               "expected_status": expected or None}
+    payload.update({k: v for k, v in extra.items() if v})
+    out = _call("POST", f"/api/anomalies/{anomaly_id}/complete", payload=payload)
+    clear_cache()
+    return out
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def rag_search(q: str, k: int = 3) -> dict:
+    """检索历史复盘（模块三读侧），追问面板用来展示"依据哪些历史经验"。"""
+    return _call("GET", "/api/rag/search", params=_q(q=q, k=k))
+
+
+def rag_reindex() -> dict:
+    """重建经验库索引：补齐未向量化的复盘，已入库的按最新内容覆盖。"""
+    out = _call("POST", "/api/rag/reindex")
+    clear_cache()
+    return out
+
+
+# ---------------- 飞书卡片预览（模块一） ----------------
+@st.cache_data(ttl=60, show_spinner=False)
+def get_feishu_preview(anomaly_id: str, store: str, day: str, lookback: int,
+                       kind: str = "alert") -> dict:
+    return _call("GET", f"/api/feishu/preview/{anomaly_id}",
+                 params=_q(store=store, day=day, lookback=lookback, kind=kind))
