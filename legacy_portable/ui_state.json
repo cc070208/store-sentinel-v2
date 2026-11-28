@@ -1,0 +1,28 @@
+{
+  "uploads": {
+    "schedule": [
+      "staff_roster.csv"
+    ],
+    "daily_report": [
+      "daily_report.csv"
+    ],
+    "appointment": [
+      "appointment.csv"
+    ],
+    "delivery": [
+      "delivery.csv"
+    ],
+    "complaint": [
+      "complaint.csv"
+    ]
+  },
+  "source_mode": "上传业务 CSV",
+  "store": "S01",
+  "day": "2026-11-03",
+  "baseline_mode": "自定义日期区间",
+  "lookback": 7,
+  "b_start": "2026-10-27",
+  "b_end": "2026-11-02",
+  "active_account_id": "deepseek",
+  "active_model": "deepseek-flash"
+}

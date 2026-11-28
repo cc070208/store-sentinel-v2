@@ -1,0 +1,36 @@
+# Streamlit 运行配置（本地与容器共用）
+# 只放「两边都该一样」的项；端口、headless、错误详情这类随环境变的，
+# 一律走命令行参数或 STREAMLIT_ 环境变量，不写死在这里。
+
+[server]
+# 排班表 + 六张业务表，单份 xlsx 可能几十 MB
+maxUploadSize = 200
+# 上传目录不对外暴露静态服务（经营数据不允许直接 URL 访问）
+enableStaticServing = false
+
+[browser]
+# 关闭匿名用量上报：数据不出内网
+gatherUsageStats = false
+
+[runner]
+# 关掉 magic：它在每次 rerun 都会重新解析并改写 app.py 的 AST
+# （实测 3500 行的文件要吃 0.6s，占一次 rerun 的一半）。
+# 代价是不能写「裸表达式自动显示」——本工程全部是显式 st.xxx() 调用，
+# 已用 AST 扫描确认没有任何裸表达式依赖它。
+magicEnabled = false
+
+[theme]
+# 品牌色 = 主区折线图的那条蓝（#2E86DE）。
+# 为什么用主题而不是继续写 CSS：滑块/单选/复选框这些控件的填充色
+# 是 react-aria 组件内联算出来的（新版 Streamlit 已从 baseweb 迁走），
+# 用 `[data-baseweb="slider"]` 这类选择器根本匹配不到 —— 实测写了没反应。
+# primaryColor 是官方支持的入口，一改全站控件的强调色就统一了。
+primaryColor = "#2E86DE"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F7F8FA"
+textColor = "#101828"
+font = "sans serif"
+
+[client]
+# 工具栏保留（下载 CSV 按钮由页面自己提供，工具菜单仍有用）
+toolbarMode = "auto"

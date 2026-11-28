@@ -1,0 +1,60 @@
+# ============================================================
+# 门店经营异常哨兵 · 单机编排
+# 拓扑：nginx(443/TLS 终止) → streamlit(8501, 仅内网)
+# 数据：./data 与 ./uploads 挂卷，重建容器不丢
+# 用法：
+#   cp .env.example .env   # 填 LLM key 与飞书 webhook
+#   docker compose up -d
+# ============================================================
+services:
+  sentinel:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: store-sentinel:latest
+    container_name: sentinel-app
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      SENTINEL_DB: /app/data/sentinel.db
+      TZ: Asia/Singapore
+    volumes:
+      - ../data:/app/data
+      - ../uploads:/app/uploads
+    expose:
+      - "8501"
+    # 不映射到宿主端口：只让 nginx 能访问，避免绕过 TLS 直连
+    networks:
+      - sentinel-net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health',timeout=4).status==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: sentinel-gateway
+    restart: unless-stopped
+    depends_on:
+      sentinel:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./certs:/etc/nginx/certs:ro
+    networks:
+      - sentinel-net
+
+networks:
+  sentinel-net:
+    driver: bridge

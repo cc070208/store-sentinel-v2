@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/_selftest*
+uploads/*
+!uploads/.gitkeep
+deploy/.env
+deploy/certs/
+.git/
+*.csv
+!sql/*.csv
+*.xlsx
+*.zip
