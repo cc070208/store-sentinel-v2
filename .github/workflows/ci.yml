@@ -81,10 +81,11 @@ jobs:
           assert cf["ingress"][-1].get("service") == "http_status:404", "ingress 末尾必须有兜底"
           print("cloudflared 配置 OK：ingress", len(cf["ingress"]), "条")
 
-          # 部署工作流
+          # 部署工作流：手动闸门模式 —— push 只跑 CI，上线必须有人点 Run workflow
           wf = yaml.safe_load(pathlib.Path(".github/workflows/deploy.yml").read_text(encoding="utf-8"))
           trig = wf.get(True) or wf.get("on")
-          assert "push" in trig, "工作流未监听 push"
+          assert "workflow_dispatch" in trig, "deploy.yml 缺少手动触发入口，上线闸门失效"
+          assert "push" not in trig, "deploy.yml 不应由 push 触发：多人协作时 push 不得到生产"
           print("deploy.yml OK：jobs =", list(wf["jobs"]))
           PY
 

@@ -1,15 +1,16 @@
 name: Deploy to production
 
-# 推 main 即上线：拉代码 -> （依赖变了才装）-> 重启服务 -> 健康检查
+# 手动闸门：push 只跑 CI，不上线。
+# 上线由维护者在 Actions 页面点 Run workflow 触发 —— 多人协作时，
+# 别人把代码推到 main 不会直接改生产，必须先看过效果再放行。
+# 拉代码 -> （依赖变了才装）-> 重启服务；fill 一个旧 commit 可用于回退。
 on:
-  push:
-    branches: [main]
-    # 只改文档不必重启服务
-    paths-ignore:
-      - "**.md"
-      - "docs/**"
-      - "logs/**"
-  workflow_dispatch:        # 也支持在 Actions 页面手动点一次
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "要部署的分支名或 commit sha（留空=main；填旧 sha 即回退）"
+        required: false
+        default: ""
 
 # 同一时间只跑一个部署，避免两次 push 交叉重启
 concurrency:
@@ -27,6 +28,9 @@ jobs:
     steps:
       - name: SSH 拉代码并重启服务
         uses: appleboy/ssh-action@v1.2.0
+        env:
+          # 走 env 而不是把输入直接拼进 script，避免 shell 注入
+          TARGET_REF: ${{ github.event.inputs.ref }}
         with:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
@@ -34,14 +38,27 @@ jobs:
           port: ${{ secrets.DEPLOY_PORT || 22 }}
           script_stop: true          # 任何一步失败立刻中止，不继续重启
           command_timeout: 10m
+          envs: TARGET_REF
           script: |
             set -euo pipefail
             cd "${{ secrets.DEPLOY_PATH }}"
 
-            echo "== 拉取代码 =="
+            TARGET="${TARGET_REF:-main}"
+            echo "== 拉取代码（目标：$TARGET）=="
             git fetch --prune origin
             BEFORE=$(git rev-parse HEAD)
-            git reset --hard origin/main
+
+            # 先当分支名解析，再当 commit sha 解析；都不成立就直接失败
+            if git rev-parse --verify "origin/$TARGET" >/dev/null 2>&1; then
+              SHA=$(git rev-parse "origin/$TARGET")
+            elif git rev-parse --verify "$TARGET" >/dev/null 2>&1; then
+              SHA=$(git rev-parse "$TARGET")
+            else
+              echo "找不到目标版本：$TARGET"
+              exit 1
+            fi
+
+            git reset --hard "$SHA"
             AFTER=$(git rev-parse HEAD)
             echo "$BEFORE -> $AFTER"
 

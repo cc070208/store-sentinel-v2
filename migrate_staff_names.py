@@ -22,7 +22,8 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from shared.database import SessionLocal, engine, init_db
 from shared.models import DimStaff, Roster
 
-# 演示用姓名名单：工号 -> 姓名。上线时由 HR 系统同步替换本表。
+# 演示用姓名名单：工号 -> 姓名。**全部为虚构演示数据**，与任何真实员工无关。
+# 上线时由 HR 系统同步替换本表；仓库公开前已确认此名单不含真实个人信息。
 NAMES: dict[str, str] = {
     # S01
     "S01-T01": "陈建国", "S01-T02": "李红", "S01-T03": "周敏",
