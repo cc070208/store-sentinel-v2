@@ -256,6 +256,35 @@ class Employee(Base):
     role: Mapped[str] = mapped_column(String(24), nullable=False, default="store_manager")
     store_id: Mapped[str | None] = mapped_column(String(16))
     active: Mapped[int | None] = mapped_column(Integer, default=1)
+    # 密码哈希（pbkdf2_sha256$轮数$salt$hash）。为 None 表示该账号还不能登录，
+    # 需要管理员初始化 —— 不设"空密码即通过"的兜底，那等于没有认证。
+    password_hash: Mapped[str | None] = mapped_column(String(255))
+
+
+class FeishuMessage(Base):
+    """处置通知与飞书消息的对应关系（t_feishu_message）。
+
+    为什么需要一张表：撤销指派时要撤回**刚才那条**指派卡，
+    而 webhook 本身不返回 message_id、应用 API 才返回。
+    落库之后，即使服务重启、换人操作，也能找到该撤哪条。
+
+    一条异常可能有多条通知（指派、改派、撤销），所以用自增 id 逐条记，
+    撤回时取最后一条未撤回的。
+    """
+
+    __tablename__ = "t_feishu_message"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    anomaly_id: Mapped[str] = mapped_column(String(48), index=True)
+    message_id: Mapped[str | None] = mapped_column(String(128))
+    chat_id: Mapped[str | None] = mapped_column(String(64))
+    # webhook 通道没有 chat_id，只能记群名（配置里的别名）。
+    # 撤销时必须知道原消息发到了哪个群，否则覆盖声明会发到错的群。
+    channel_ref: Mapped[str | None] = mapped_column(String(64))
+    channel: Mapped[str | None] = mapped_column(String(16))   # webhook / app
+    kind: Mapped[str | None] = mapped_column(String(16))      # assign / unassign
+    recalled: Mapped[int | None] = mapped_column(Integer, default=0)
+    at: Mapped[str | None] = mapped_column(String(19))
 
 
 class LlmConfigRow(Base):

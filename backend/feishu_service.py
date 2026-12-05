@@ -24,6 +24,13 @@ from datetime import datetime
 from typing import Any, Callable
 from urllib.parse import quote
 
+# 卡片文案也用同一份大白话口径：异常依据是规则引擎产的，本体带 σ/基线 这类词，
+# 直接贴进群里等于让店长再看一遍天书。
+try:
+    from engine.plain_cn import plain_term
+except ImportError:                                   # 以顶层模块方式导入时
+    from plain_cn import plain_term
+
 # 允许单独 import 本模块（跑脚本/发测试卡片）时也能读到 .env；
 # 不依赖调用方先去 import shared.database 顺带触发 load_dotenv
 try:
@@ -102,6 +109,19 @@ def _note(text: str) -> dict:
     return {"tag": "note", "elements": [{"tag": "plain_text", "content": text}]}
 
 
+def _clip(text: Any, limit: int = 60) -> str:
+    """截断到整句/整分句，不在话说到一半时切断（"…逾期"这种尾巴最难看）。"""
+    s = str(text or "").strip()
+    if len(s) <= limit:
+        return s
+    head = s[:limit]
+    for mark in ("。", "；", "，", "、"):
+        pos = head.rfind(mark)
+        if pos >= limit // 2:
+            return head[:pos]
+    return head.rstrip() + "…"
+
+
 def _num(v: Any) -> str:
     """5.0 -> 5；0.85 保留原样。卡片里出现"5.0 件"会显得系统在显示浮点数。"""
     if v is None:
@@ -111,6 +131,49 @@ def _num(v: Any) -> str:
     return str(v)
 
 
+# 单位 → (数值格式, 差值措辞)
+# pct 的原始值是比率（0.846），必须乘 100 才是百分比 —— 之前晨报直接打印
+# 原始浮点，出来是「0.8461538461538461」，等于把数据库里的数贴给了店长。
+_UNIT_FMT: dict[str, tuple[str, str, float]] = {
+    "pct":   ("{:.1%}", " 个百分点", 100.0),
+    "day":   ("{:.1f} 天", " 天", 1.0),
+    "rate":  ("{:.1f} 件/百单", " 件/百单", 1.0),
+    "count": ("{:.0f} 件", " 件", 1.0),
+    "%":     ("{:.0f}%", " 个百分点", 1.0),   # 已经换算过的百分比
+}
+
+
+def fmt_value(v: Any, unit: str = "") -> str:
+    """把指标值写成店长看得懂的数：84.6% / 21.5 天 / 5.0 件/百单。"""
+    if v is None:
+        return "—"
+    spec = _UNIT_FMT.get(str(unit or ""))
+    if not spec:
+        return _num(v)
+    try:
+        return spec[0].format(float(v))
+    except (TypeError, ValueError):
+        return _num(v)
+
+
+def fmt_gap(value: Any, baseline: Any, unit: str = "") -> str:
+    """写「比平时差多少」：多 10.6 天 / 少 5.2 个百分点。
+
+    比率用「百分点」而不是百分比：「少了 5.2 个百分点」店长一听就懂，
+    「-5.6%」还得在脑子里换算一次。
+    """
+    spec = _UNIT_FMT.get(str(unit or ""))
+    if not spec or value is None or baseline is None:
+        return ""
+    try:
+        gap = (float(value) - float(baseline)) * spec[2]
+    except (TypeError, ValueError):
+        return ""
+    if abs(gap) < (0.05 if spec[2] == 100.0 else 0.05):
+        return "基本没变"
+    return f"{'多' if gap > 0 else '少'} {abs(gap):.1f}{spec[1]}"
+
+
 def alert_card(*, anomaly_id: str, store_id: str, day: str, type_: str,
                severity: str, reason: str, value: float | None = None,
                baseline: float | None = None, z: float | None = None,
@@ -118,7 +181,7 @@ def alert_card(*, anomaly_id: str, store_id: str, day: str, type_: str,
                recommend_id: str = "", recommend_name: str = "",
                status: str = "待处理", web_path: str = "/",
                link_mode: bool = False, advice: str = "",
-               team_text: str = "") -> dict:
+               team_text: str = "", plain: str = "") -> dict:
     """高危告警卡片：三个按钮（指派 / 忽略 / 去 Web 端）。
 
     业务口径是 T-1：门店闭店后才能汇总完整数据，所以文案一律写"昨日"，
@@ -126,10 +189,13 @@ def alert_card(*, anomaly_id: str, store_id: str, day: str, type_: str,
     """
     _pct = (f"{delta_pct:+.0f}%" if delta_pct is not None
             else (f"{z:+.2f}σ" if z is not None else ""))
-    _val = f"{_num(value)}{unit}" if value is not None else ""
-    headline = f"{store_id} 门店昨日发生{type_} {_val}".strip()
-    if _pct:
-        headline += f"（偏离基线 {_pct}）"
+    _gap = fmt_gap(value, baseline, unit)
+    _val = fmt_value(value, unit) if value is not None else ""
+    headline = f"{store_id} 门店昨日{type_} {_val}".strip()
+    if _gap and _gap != "基本没变":
+        headline += f"，比平时{_gap.replace('多 ', '多').replace('少 ', '少')}"
+    elif _pct:
+        headline += f"（偏离平时 {_pct}）"
     if advice:
         headline += f"，建议{advice}"
     headline += "。"
@@ -137,11 +203,16 @@ def alert_card(*, anomaly_id: str, store_id: str, day: str, type_: str,
     lines = [
         f"**{headline}**",
         f"**经营日**：{day}　**严重度**：{severity}　`{anomaly_id}`",
-        f"**触发依据**：{reason}",
     ]
+    # 群里第一眼要看到"到底怎么回事"，所以大白话放在触发依据前面；
+    # 触发依据是复核用的数字，往下放一行。
+    if plain:
+        lines.append(f"**最可能的原因**：{plain}")
+    lines.append(f"**触发依据**：{reason}")
     if value is not None or baseline is not None:
-        lines.append(f"**当期值** {_num(value)}　**基线** {_num(baseline)}"
-                     + (f"　**偏离** {_pct}" if _pct else ""))
+        # 不写「偏离 -6%」这种要二次换算的写法：直接说"平时多少、差多少"
+        lines.append(f"**昨天** {fmt_value(value, unit)}　**平时** {fmt_value(baseline, unit)}"
+                     + (f"　**差** {_gap}" if _gap else ""))
     if recommend_id:
         lines.append(f"**推荐处理人**：{recommend_id} {recommend_name}".rstrip())
     # 一条异常可能有多人。这里必须写清"主责是谁"——
@@ -188,30 +259,105 @@ def alert_card(*, anomaly_id: str, store_id: str, day: str, type_: str,
     }
 
 
+# 异常类型/指标键（中文）→ 指标 key（英文），用于把「哪件事」对到「哪一行数值」
+_KEY_ALIAS = {
+    "到店率": "arrival", "真实到店率": "arrival",
+    "成交率": "deal",
+    "交付周期": "cycle", "平均交付天数": "cycle",
+    "投诉率": "rate", "投诉处理时长": "duration",
+    "投诉件数": "count", "投诉滞留": "linger",
+}
+
+
 def daily_card(*, store_id: str, day: str, metrics: list[dict],
+               anomalies: list[dict] | None = None,
                anomaly_count: int | None = None, web_path: str = "/") -> dict:
-    """每日早报卡片：晨会提示 + 核心指标一览 + 跳转 Web 端。
+    """每日早报卡片：一句话说清昨天怎样、今天要做什么。
 
-    metrics 每项：{"name": str, "value": Any, "baseline": Any, "delta_pct": float|None,
-                   "issue": str}
+    为什么不用表格：
+    群里那张「指标 | 本期 | 基线 | 变化」的表，一是飞书 markdown 根本渲染不了表格，
+    二是把 5 项指标连浮点尾巴一起贴出来 —— 店长得自己找哪一行有问题。
+    成熟做法是结论先行：
+      ① 第一句给判断（几件事 / 都正常）；
+      ② 只展开真正越界的那 1~2 项，写「现在是 X，平时 Y，差多少」；
+      ③ 其余收成一行，只报数不带表；
+      ④ 主按钮直达要处理的那条，副按钮看全量。
+
+    metrics 每项：{label, value, baseline, unit, z, better, key}
+    anomalies：快照里的异常卡（取 metric_key 判断哪些指标真的越界）
     """
-    rows = ["**指标**　｜　**本期**　｜　**基线**　｜　**变化**"]
-    for m in metrics:
-        delta = m.get("delta_pct")
-        arrow = ""
-        if delta is not None:
-            arrow = f"🔺{delta:+.1%}" if delta > 0 else f"🔻{delta:.1%}"
-        rows.append(f"{m.get('name', '')}　｜　{m.get('value', '—')}"
-                    f"　｜　{m.get('baseline', '—')}　｜　{arrow or '—'}")
-    issues = [m["issue"] for m in metrics if m.get("issue")]
-    body = "\n".join(rows)
-    if issues:
-        body += "\n\n**需要关注**\n" + "\n".join(f"- {x}" for x in issues)
+    ms = [m for m in metrics if m.get("value") is not None
+          and m.get("available", True)]
+    alarms = [a for a in (anomalies or [])]
+    n = len(alarms) if anomalies is not None else int(anomaly_count or 0)
 
-    n = anomaly_count
-    head = (f"**{store_id} 门店昨日经营数据已生成。"
-            + (f"发现 {n} 项异常，" if n else "各指标均在阈值内，")
-            + "请点击卡片了解详情并安排今日行动。**")
+    # 异常卡里的「指标键」是中文（到店率/交付周期/投诉件数），
+    # 指标列表里的 key 是英文（arrival/cycle/count）。不归一化就一条都对不上，
+    # 卡片会变成"有 2 件事"却不知道是哪两件。
+    def _key(raw: Any) -> str:
+        k = str(raw or "").strip()
+        return _KEY_ALIAS.get(k, k)
+
+    alarm_keys = {_key(a.get("metric_key")) for a in alarms if a.get("metric_key")}
+
+    def _line(m: dict, mark: str) -> str:
+        gap = fmt_gap(m.get("value"), m.get("baseline"), str(m.get("unit") or ""))
+        base = fmt_value(m.get("baseline"), str(m.get("unit") or ""))
+        head = f"{mark} **{m.get('label') or ''}** {fmt_value(m.get('value'), str(m.get('unit') or ''))}"
+        if gap and gap != "基本没变":
+            return f"{head}　—　平时 {base}，{gap}"
+        return f"{head}　—　与平时持平（{base}）"
+
+    def _worse(m: dict) -> bool:
+        """数值往坏的方向走了吗？better=up 的指标跌了算坏，down 的反之。"""
+        try:
+            v, b = float(m.get("value")), float(m.get("baseline"))
+        except (TypeError, ValueError):
+            return False
+        return v < b if str(m.get("better") or "up") == "up" else v > b
+
+    picks = [m for m in ms if _key(m.get("key")) in alarm_keys][:2]
+    if not picks and ms:
+        # 没有异常卡（或卡片没带指标键）时，退一步取偏离最大的一项，
+        # 保证"今天要看什么"永远是具体某一行，而不是一句"一切正常"。
+        top = sorted(ms, key=lambda x: -abs(float(x.get("z") or 0)))[0]
+        if abs(float(top.get("z") or 0)) >= 2:
+            picks = [top]
+    rest = [m for m in ms if all(m is not p for p in picks)]
+
+    if n:
+        head = f"**昨天有 {n} 件事要今天处理。**"
+    else:
+        head = "**昨天各指标都在平时范围内，今天按常规节奏走。**"
+
+    blocks = [head]
+    if picks:
+        blocks.append("\n".join(_line(m, "⚠️" if _worse(m) else "✅") for m in picks))
+    elif alarms:
+        # 有些异常不对应上面那五个指标（如「投诉滞留」看的是工单天数），
+        # 这时只写"有 1 件事"却不说是哪件，等于让店长自己去翻 —— 用异常本身的依据补一行。
+        for a in alarms[:2]:
+            # 异常依据来自规则引擎，里面可能带 σ/基线 这类词，先过一遍大白话口径
+            reason = _clip(plain_term(str(a.get("reason") or "")), 64)
+            line = f"⚠️ **{a.get('type') or '经营异常'}**"
+            if reason:
+                line += f"　—　{reason}"
+            blocks.append(line)
+    if rest:
+        brief = "、".join(f"{m.get('label')} {fmt_value(m.get('value'), str(m.get('unit') or ''))}"
+                         for m in rest)
+        blocks.append(f"其他 {len(rest)} 项：{brief}")
+    if n:
+        blocks.append("点下面按钮直接进入处置页，指派、限期、复盘都在里面完成。")
+
+    first = alarms[0] if alarms else {}
+    action = (_btn(f"去处理这 {n} 件事", "primary",
+                   url=entry_url(web_path, anomaly=str(first.get("id") or ""),
+                                 store=store_id))
+              if n else _btn("查看完整看板", "primary", url=entry_url(web_path)))
+    actions = [action]
+    if n:
+        actions.append(_btn("查看完整看板", "default", url=entry_url(web_path)))
 
     return {
         "config": {"wide_screen_mode": True},
@@ -221,14 +367,10 @@ def daily_card(*, store_id: str, day: str, metrics: list[dict],
                       "content": f"☀️ 【晨会提示】{store_id} · {str(day)[5:]}"},
         },
         "elements": [
-            _md(head),
+            _md("\n".join(blocks)),
             {"tag": "hr"},
-            _md(body),
-            {"tag": "hr"},
-            {"tag": "action", "actions": [
-                _btn("查看完整看板", "primary", url=entry_url(web_path)),
-            ]},
-            _note("数据截止至昨日（T-1）· 口径：到店率 / 交付周期 / 投诉滞留 / 投诉件数"),
+            {"tag": "action", "actions": actions},
+            _note(f"对比基准：该店过去 7 天的平时水平（不含当天）· 数据截止 {str(day)[5:]}（T-1）"),
         ],
     }
 
@@ -265,6 +407,98 @@ def urge_card(*, anomaly_id: str, store_id: str, day: str, type_: str,
 def webhook_payload(card: dict) -> dict:
     """自定义机器人 webhook 的请求体。"""
     return {"msg_type": "interactive", "card": card}
+
+
+# ---------------------------------------------------------------- 处置同步卡片
+def assignment_card(*, anomaly_id: str, store_id: str, day: str, type_: str,
+                    owner_name: str, team_names: list[str], operator: str,
+                    reason: str = "", web_path: str = "/") -> dict:
+    """指派成功后发到群的卡片。
+
+    为什么单独做一张，而不是复用告警卡片：
+      告警卡片说「这条异常需要人处理」，指派卡片说「现在谁在处理」。
+      混在一起会让群里同时存在两张状态矛盾的卡，店长不知道该看哪张。
+    """
+    team = "　".join(team_names or ([owner_name] if owner_name else []))
+    lines = [
+        f"**已指派**：{type_}　`{anomaly_id}`",
+        f"**门店**：{store_id}　**经营日**：{day}",
+        f"**主责**：{owner_name or '未登记'}",
+    ]
+    if len(team_names) > 1:
+        lines.append(f"**协同**：{'、'.join(team_names[1:])}")
+    if reason:
+        lines.append(f"**指派依据**：{reason[:120]}")
+    lines.append(f"**操作人**：{operator or '未知'}")
+    return {
+        "config": {"wide_screen_mode": True},
+        "header": {"template": "blue",
+                   "title": {"tag": "plain_text",
+                             "content": f"👤 已指派 · {store_id} · {str(day)[5:]}"}},
+        "elements": [
+            _md("\n".join(lines)),
+            {"tag": "action", "actions": [
+                _btn("去 Web 端跟进", "primary",
+                     url=entry_url(web_path, anomaly=anomaly_id, store=store_id)),
+            ]},
+            _note(f"指派状态变更同步 · {datetime.now():%Y-%m-%d %H:%M}"),
+        ],
+    }
+
+
+def unassign_card(*, anomaly_id: str, store_id: str, day: str, type_: str,
+                  owner_name: str, operator: str, reason: str = "",
+                  original_message_id: str = "", web_path: str = "/") -> dict:
+    """撤销指派后的覆盖声明。
+
+    webhook 通道发出的消息**没有 message_id，无法真正删除**，
+    所以只能再发一张显式声明「刚才那条指派作废」——
+    这样群里后看到的人不会按旧卡片去执行。
+    应用 API 通道会先尝试真撤回原消息，成功时这张卡就不发。
+    """
+    lines = [
+        f"**已撤销指派**：{type_}　`{anomaly_id}`",
+        f"**门店**：{store_id}　**经营日**：{day}",
+        f"**原主责**：{owner_name or '未登记'}　→　**现状态**：待处理",
+    ]
+    if reason:
+        lines.append(f"**撤销理由**：{reason[:120]}")
+    lines.append(f"**操作人**：{operator or '未知'}")
+    if original_message_id:
+        lines.append(f"_（原指派消息 `…{original_message_id[-6:]}` 已作废）_")
+    return {
+        "config": {"wide_screen_mode": True},
+        "header": {"template": "grey",
+                   "title": {"tag": "plain_text",
+                             "content": f"↩ 已撤销指派 · {store_id} · {str(day)[5:]}"}},
+        "elements": [
+            _md("\n".join(lines)),
+            {"tag": "action", "actions": [
+                _btn("去 Web 端重新指派", "primary",
+                     url=entry_url(web_path, anomaly=anomaly_id, store=store_id)),
+            ]},
+            _note(f"状态回滚同步 · {datetime.now():%Y-%m-%d %H:%M}"),
+        ],
+    }
+
+
+def recall_message(message_id: str, chat_id: str = "") -> dict:
+    """应用 API 撤回一条自己发的消息（webhook 通道不支持）。
+
+    失败不抛给调用方 —— 通知是辅助链路，不能因为撤回失败让撤销指派回滚。
+    """
+    mid = (message_id or "").strip()
+    if not mid:
+        return {"ok": False, "reason": "no_message_id"}
+    try:
+        from lark_oapi.api.im.v1 import DeleteMessageRequest
+        req = DeleteMessageRequest.builder().message_id(mid).build()
+        resp = get_client().im.v1.message.delete(req)
+        if not resp.success():
+            return {"ok": False, "reason": f"code={resp.code} msg={resp.msg}"}
+        return {"ok": True, "message_id": mid}
+    except Exception as exc:
+        return {"ok": False, "reason": f"{type(exc).__name__}: {exc}"}
 
 
 # ---------------------------------------------------------------- 回调解析
@@ -472,7 +706,78 @@ def webhook_url() -> str:
     return (os.getenv("SENTINEL_FEISHU_WEBHOOK") or "").strip()
 
 
-def send_card_webhook(card: dict, hook: str = "") -> dict:
+HOOK_PREFIX = "https://open.feishu.cn/open-apis/bot/v2/hook/"
+
+
+def webhooks() -> dict[str, str]:
+    """别名 -> 地址。别名直接用群名，配置里怎么写，日志里就怎么显示。
+
+    SENTINEL_FEISHU_WEBHOOKS=S02=https://…,S01=https://…
+    一条地址对应一个群（自定义机器人生来如此），所以多群就是多条地址。
+    """
+    raw = (os.getenv("SENTINEL_FEISHU_WEBHOOKS") or "").strip()
+    out: dict[str, str] = {}
+    for chunk in raw.split(","):
+        chunk = chunk.strip()
+        if not chunk or "=" not in chunk:
+            continue
+        alias, url = chunk.split("=", 1)
+        alias, url = alias.strip(), url.strip()
+        if not alias:
+            continue
+        if not url.startswith(HOOK_PREFIX):
+            _log(f"忽略无效群配置：{alias}（地址不是 webhook 前缀）")
+            continue
+        out[alias] = url
+    return out
+
+
+class GroupNotBound(RuntimeError):
+    """该门店没有绑定群。故意抛错而不是偷偷发到别的群。"""
+
+
+def push_stores() -> list[str]:
+    """允许推送到群里的门店白名单。
+
+    不配 = 只推「已绑定群」的门店；配了就严格按配置来（与已绑定群取交集，
+    配错店号不会把消息发到不存在的群）。
+    """
+    raw = (os.getenv("SENTINEL_PUSH_STORES") or "").strip()
+    bound = [k.strip().upper() for k in webhooks().keys()
+             if k.strip().upper().startswith("S")]
+    if not raw:
+        return bound
+    want = [x.strip().upper() for x in raw.split(",") if x.strip()]
+    return [s for s in want if s in bound]
+
+
+def webhook_for(store_id: str = "", alias: str = "",
+                allow_default: bool = False) -> tuple[str, str]:
+    """按门店找群：精确别名命中即返回，找不到就返回空 —— **绝不回落别的门店群**。
+
+    之前回落 DEFAULT 是为了「消息不丢」，代价是 S03 的单店明细被发进 S02 群，
+    等于绕过了门店隔离。宁可漏发并在日志里报「未绑定」，也不能串群。
+    只有显式要默认群（alias=DEFAULT/HQ，或没有门店上下文的系统通知）才走默认群。
+    """
+    groups = webhooks()
+    want = (alias or store_id or "").strip().upper()
+    if want and want not in ("DEFAULT", "HQ"):
+        for k, v in groups.items():
+            if k.strip().upper() == want:
+                return k, v
+        return "", ""
+
+    if allow_default or want in ("DEFAULT", "HQ") or not want:
+        default = webhook_url()
+        if default:
+            return "DEFAULT", default
+        hq = groups.get("HQ")
+        if hq:
+            return "HQ", hq
+    return "", ""
+
+
+def send_card_webhook(card: dict, hook: str = "", alias: str = "") -> dict:
     """自定义机器人 webhook：个人版唯一可用的通道，单向推送。
 
     只依赖 requests，不需要 tenant_access_token —— 也就绕开了
@@ -480,9 +785,12 @@ def send_card_webhook(card: dict, hook: str = "") -> dict:
     """
     import requests
 
-    hook = (hook or webhook_url()).strip()
+    if not hook and alias:
+        a, hook = webhook_for(alias=alias, allow_default=alias.upper() in ("DEFAULT", "HQ"))
+        alias = a or alias
+    hook = (hook or "").strip()
     if not hook:
-        raise RuntimeError("未配置 SENTINEL_FEISHU_WEBHOOK")
+        raise GroupNotBound(f"群 {alias or '—'} 未配置 webhook 地址")
 
     try:
         resp = requests.post(hook, json={"msg_type": "interactive", "card": card},
@@ -499,21 +807,37 @@ def send_card_webhook(card: dict, hook: str = "") -> dict:
     code = data.get("code", data.get("StatusCode"))
     if code not in (0, None):
         raise RuntimeError(f"飞书拒收：code={code} msg={data.get('msg') or data.get('StatusMessage')}")
-    _log(f"卡片已通过 webhook 发送（HTTP {resp.status_code}）")
-    return {"ok": True, "channel": "webhook", "hook_tail": hook[-8:]}
+    _log(f"卡片已发送 群={alias or '默认'} 尾号={hook[-8:]}（HTTP {resp.status_code}）")
+    return {"ok": True, "channel": "webhook", "alias": alias or "DEFAULT",
+            "hook_tail": hook[-8:]}
 
 
-def deliver(card: dict, chat_id: str = "") -> dict:
-    """按可用通道发送：配了 webhook 就用 webhook（个人版唯一可行），否则走应用 API。"""
+def deliver(card: dict, chat_id: str = "", store_id: str = "",
+            alias: str = "") -> dict:
+    """按门店发到对应群。
+
+    带 store_id 时必须命中该门店自己的群；没命中就抛 GroupNotBound，
+    **不再回落默认群** —— 跨店数据串群比漏发严重得多。
+    只有不带门店上下文（或显式 alias=DEFAULT）的系统通知才走默认群。
+    """
+    groups = webhooks()
+    if groups or alias:
+        a, hook = webhook_for(store_id=store_id, alias=alias,
+                              allow_default=not store_id)
+        if not hook:
+            raise GroupNotBound(
+                f"门店 {store_id or '—'} 未绑定飞书群，已跳过（不回落其他门店群）")
+        return send_card_webhook(card, hook=hook, alias=a)
+    # 兼容老配置：只配了 SENTINEL_FEISHU_WEBHOOK 的单群模式，全部发那一个群
     if webhook_url():
-        return send_card_webhook(card)
+        return send_card_webhook(card, alias="DEFAULT")
     return send_card(chat_id, card)
 
 
-def send_test_card(chat_id: str = "", **kw) -> dict:
+def send_test_card(chat_id: str = "", alias: str = "", **kw) -> dict:
     """给群里发测试卡片。有 webhook 自动切成链接模式（按钮改跳转）。"""
-    link = bool(webhook_url())
-    return deliver(test_card(link_mode=link, **kw), chat_id)
+    link = bool(webhook_url() or webhooks())
+    return deliver(test_card(link_mode=link, **kw), chat_id, alias=alias)
 
 
 # ============================================================

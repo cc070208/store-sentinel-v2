@@ -47,14 +47,19 @@ from shared.database import (DATABASE_URL, SessionLocal, engine, get_db, init_db
                              log_access, pragma_status)
 from shared.models import (
     AccessLog, AnomalyLog, Appointment, Approval, Complaint, DailyReport, Delivery,
-    Disposition, Employee, Experience, FeishuEvent, LlmConfigRow, PostMortem,
-    Roster, ThresholdApply, UploadLog,
+    Disposition, Employee, Experience, FeishuEvent, FeishuMessage, LlmConfigRow,
+    PostMortem, Roster, ThresholdApply, UploadLog,
 )
 
 try:                                    # 作为包导入（uvicorn backend.main:app）
     from backend import feishu_service as fs
 except ImportError:                     # 兜底：直接 python backend/main.py 调试
     import feishu_service as fs
+
+try:                                    # 登录/令牌（唯一签发点，见 backend/auth.py）
+    from backend import auth as auth_mod
+except ImportError:
+    import auth as auth_mod
 
 try:
     from privacy import redact_sources
@@ -76,9 +81,16 @@ SRC_TABLES = {
     "complaint": "f_complaint",
     "staff_roster": "f_roster",
 }
-METRIC_KEYS = {"真实到店率": "arrival", "平均交付周期": "cycle",
-               "投诉滞留时效": "linger", "当日投诉件数": "count"}
-ANOMALY_TO_KEY = {"到店率": "arrival", "交付周期": "cycle",
+# label → 前端/趋势图用的英文键。按 label 匹配（metrics 里带的是 label），
+# 旧 label 一并保留：历史落库的 snapshot 还是老名字，删掉会让旧详情页空白。
+METRIC_KEYS = {"真实到店率": "arrival", "成交率": "deal",
+               "平均交付天数": "cycle", "投诉率（每百单）": "rate",
+               "投诉处理时长": "duration",
+               "平均交付周期": "cycle", "投诉滞留时效": "linger",
+               "当日投诉件数": "count"}
+ANOMALY_TO_KEY = {"到店率": "arrival", "成交率": "deal", "交付周期": "cycle",
+                  "投诉率": "rate", "投诉处理时长": "duration",
+                  # 旧口径兼容：历史报警仍是这两个键，不能直接删
                   "投诉滞留": "linger", "投诉件数": "count"}
 ACTION_TO_STATUS = {
     "已指派": "已指派",
@@ -144,16 +156,39 @@ def _employee(email: str) -> dict:
             "store_id": row[3], "active": int(row[4] or 0)}
 
 
-def _pick_email(cf_email: str | None, x_email: str | None) -> tuple[str | None, str]:
+def _pick_email(cf_email: str | None, x_email: str | None,
+                authorization: str | None = None) -> tuple[str | None, str]:
     """解析身份，返回 (email, 来源)。
 
     这是整个鉴权的唯一判定点，中间件和依赖都调它，避免两处逻辑漂移。
+
+    三档由 AUTH_MODE 决定（backend/auth.py 里读环境）：
+      token  —— 只认 Authorization: Bearer，登录签发。生产用这个。
+      cf     —— 只认 Cloudflare Access 注入的邮箱头（该头客户端伪造不了）。
+      header —— 认 X-User-Email，可回落到 DEMO_EMAIL。**仅本地调试**，
+                因为头是客户端随便填的，等于没有认证。
     """
-    if TRUST_CF_ACCESS:
+    mode = auth_mod.auth_mode()
+
+    payload = None
+    if authorization and authorization[:7].lower() == "bearer ":
+        payload = auth_mod.read_token(authorization[7:].strip())
+
+    if mode == "token":
+        if payload:
+            return str(payload.get("sub") or "") or None, "token"
+        # 不回落到任何头 —— 一旦回落，删掉 Authorization 就能变回"默认总部"
+        return None, "token"
+
+    if mode == "cf":
         cf = (cf_email or "").strip()
         # 关键：这里**绝不**回落到 X-User-Email 或 DEMO_EMAIL。
         # 一旦回落，"删掉头就能变总部"的洞就又开了。
         return (cf or None, "cf-access")
+
+    # header 模式：登录 token 优先（前端登录后走的就是这条），其次裸头，最后演示兜底
+    if payload:
+        return str(payload.get("sub") or "") or None, "token"
     x = (x_email or "").strip()
     if x:
         return (x, "header")
@@ -161,11 +196,15 @@ def _pick_email(cf_email: str | None, x_email: str | None) -> tuple[str | None, 
 
 
 def current_user(
+    authorization: str | None = Header(default=None),
     x_user_email: str | None = Header(default=None, alias="X-User-Email"),
     cf_email: str | None = Header(default=None, alias=CF_EMAIL_HEADER),
 ) -> dict:
-    email, source = _pick_email(cf_email, x_user_email)
+    email, source = _pick_email(cf_email, x_user_email, authorization)
     if not email:
+        mode = auth_mod.auth_mode()
+        if mode == "token":
+            raise HTTPException(status_code=401, detail="未登录或登录已过期，请重新登录")
         raise HTTPException(
             status_code=401,
             detail=("未通过 Cloudflare Access 认证：请求里没有 "
@@ -190,6 +229,39 @@ def _require_store(store: str, user: dict) -> None:
         raise HTTPException(
             status_code=403,
             detail=f"{ROLE_LABEL.get(user['role'], user['role'])}无权访问门店 {store}")
+
+
+# ============================================================
+# 登录（唯一签发令牌的地方）
+# ============================================================
+# 为什么需要它：在 AUTH_MODE=header 下，任何人删掉身份头就会回落到 DEMO_EMAIL，
+# 于是"店长只能看自己店"在真实访问面前形同虚设 —— 不用冒充店长，
+# 直接当总部就行。登录把"你是谁"变成一件需要凭证的事。
+
+class LoginBody(BaseModel):
+    email: str
+    password: str
+
+
+class PasswordBody(BaseModel):
+    old_password: str
+    new_password: str
+
+
+def _auth_row(email: str) -> dict | None:
+    """取含密码哈希的账号行（不能复用 _employee，它返回给前端，绝不能带 hash）。"""
+    with engine.connect() as conn:
+        row = conn.execute(text(
+            "SELECT email, name, role, store_id, active, password_hash "
+            "FROM dim_employee WHERE email = :e"), {"e": email}).first()
+    return dict(row._mapping) if row else None
+
+
+# 账号不存在时也跑一次 PBKDF2，让响应时间与"密码错误"不可区分，
+# 否则攻击者能靠耗时差异枚举出哪些邮箱存在。
+_DUMMY_HASH = auth_mod.hash_password("dummy-password-for-timing")
+
+
 
 
 # ============================================================
@@ -284,12 +356,17 @@ _ATTRIBUTION_CACHE: dict[tuple, dict] = {}
 
 
 def _llm_fingerprint(cfg) -> str:
-    """模型指纹：provider/base_url/model/key 任一变化都要重新归因。"""
+    """模型指纹：provider/base_url/model/key 任一变化都要重新归因。
+
+    还要带上 prompt 版本 —— 改了输出字段（如新增「建议岗位」）而模型没变时，
+    旧缓存会被直接复用，新字段永远不出现，看起来像"改了没生效"。
+    """
     if cfg is None:
         return "rule"
     import hashlib
     raw = "|".join([str(cfg.provider or ""), str(cfg.base_url or ""),
-                    str(cfg.model or ""), str(cfg.api_key or "")])
+                    str(cfg.model or ""), str(cfg.api_key or ""),
+                    str(getattr(al, "PROMPT_VERSION", "0"))])
     return hashlib.md5(raw.encode("utf-8")).hexdigest()[:16]
 
 
@@ -321,6 +398,68 @@ def _disp_map(store: str, day: str) -> dict[str, dict]:
     for row in df.to_dict("records"):
         out[str(row["anomaly_id"])] = row
     return out
+
+
+# 指派后多少分钟内应确认完成。原来前端的黄色超时提示硬编码 30 分钟，
+# 现在时效条也用它，两处必须同一个数，所以提到常量。
+SLA_MINUTES = 30
+
+
+def _wait_info(trail: list[dict], anomaly_id: str, status: str,
+               disposed_at: str = "") -> dict:
+    """等待时长与超时判定（详情页顶部时效条的唯一数据源）。
+
+    起点：有指派就从**首次指派**算（换人不重置 SLA），没指派就从系统报出算。
+    终点：已收口冻结在收口那一刻，否则算到当前 —— 不冻结的话，
+    昨天完成的单子今天再看会显示"已等待 2 天"，是假数据。
+    """
+    first_assign, closed_at = "", ""
+    for t in trail:
+        sa = str(t.get("status_after") or "")
+        if not first_assign and sa.startswith("已指派"):
+            first_assign = str(t.get("at") or "")
+        if sa.startswith(("已完成", "已忽略")):
+            closed_at = str(t.get("at") or "")
+
+    closed = str(status).startswith(("已完成", "已忽略"))
+    if closed and not closed_at:
+        closed_at = str(disposed_at or "")
+
+    detected = ""
+    try:
+        with engine.connect() as conn:
+            row = conn.execute(
+                text("SELECT detected_at FROM t_anomaly_log WHERE anomaly_id=:a "
+                     "ORDER BY id LIMIT 1"), {"a": anomaly_id}).fetchone()
+        detected = str(row[0]) if row and row[0] else ""
+    except Exception:
+        pass
+
+    def _ts(x):
+        try:
+            v = pd.to_datetime(x) if x else None
+            return None if v is None or pd.isna(v) else v
+        except Exception:
+            return None
+
+    start = _ts(first_assign) or _ts(detected)
+    end = _ts(closed_at) or pd.Timestamp.now()
+    mins = None
+    if start is not None:
+        mins = max(0, int((end - start).total_seconds() // 60))
+
+    return {
+        "minutes": mins,
+        "basis": "首次指派" if first_assign else ("系统报出" if detected else ""),
+        "from": start.strftime("%Y-%m-%d %H:%M") if start is not None else "",
+        "limit": SLA_MINUTES,
+        "closed_at": closed_at[:16],
+        "frozen": closed,
+        # 待处理不算超时：SLA 是从「指派」起算的，没派出去谈不上违约，
+        # 但界面会单独提示「未指派」，让人自己看见积压。
+        "overdue": bool(mins is not None and mins > SLA_MINUTES
+                        and not closed and first_assign),
+    }
 
 
 # ---------- 处理组：主责 + 协同 ----------
@@ -510,6 +649,13 @@ async def lifespan(_app: FastAPI):
     # 同一次点击被多次消费，虽然 event_id 幂等能挡住重复写，但会白烧连接。
     fs.set_action_handler(_apply_feishu_action)
     fs.start_ws_background()
+    # 定时推送：晨报 / 超时催办 / 高危补发。
+    # 起不来只告警 —— 推送是增强能力，不能拖垮 Web。
+    try:
+        from backend import scheduler
+        scheduler.start()
+    except Exception as exc:
+        print(f"[startup] 调度器未启动：{type(exc).__name__}: {exc}")
     # 经验库补索引放到后台线程：早期归档失败、换机器、chroma 目录被清，
     # 都会让复盘在库里却没有向量。启动补一次，服务器不需要人工干预；
     # 线程里自己开 session，不占用请求生命周期。
@@ -522,6 +668,79 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="门店经营异常哨兵 API", version="0.3.0", lifespan=lifespan)
+
+
+# ---------------- 登录路由（必须在 app 定义之后）----------------
+@app.get("/api/auth/mode")
+def auth_mode_info() -> dict:
+    """登录页需要知道当前用哪种鉴权 —— 这个接口本身必须免认证。"""
+    mode = auth_mod.auth_mode()
+    return {"mode": mode, "login_required": mode == "token",
+            "ttl": auth_mod.TOKEN_TTL}
+
+
+@app.post("/api/auth/login")
+def auth_login(body: LoginBody) -> dict:
+    email = (body.email or "").strip()
+    row = _auth_row(email)
+    stored = (row or {}).get("password_hash") or ""
+    if stored:
+        ok = auth_mod.verify_password(body.password, stored)
+    else:
+        auth_mod.verify_password(body.password, _DUMMY_HASH)
+        ok = False
+
+    if not row or not ok:
+        raise HTTPException(status_code=401, detail="账号或密码不正确")
+    if not int(row.get("active") or 0):
+        raise HTTPException(status_code=403, detail=f"账号 {email} 已停用，请联系管理员")
+
+    # 轮数升级后顺手重算（不打扰用户，也不用强制改密码）
+    if auth_mod.needs_rehash(stored):
+        try:
+            with engine.begin() as conn:
+                conn.execute(text("UPDATE dim_employee SET password_hash = :h WHERE email = :e"),
+                             {"h": auth_mod.hash_password(body.password), "e": email})
+        except Exception:
+            pass
+
+    token = auth_mod.issue_token(email, str(row.get("role") or ""))
+    # 审计由 audit_middleware 统一记录（它也能从令牌里解出身份），
+    # 这里不再写一次，否则同一请求会出现两条日志。
+    return {
+        "ok": True, "token": token, "expires_in": auth_mod.TOKEN_TTL,
+        "user": {"email": email, "name": row.get("name"),
+                 "role": row.get("role"),
+                 "role_label": ROLE_LABEL.get(str(row.get("role")), str(row.get("role"))),
+                 "store_id": row.get("store_id")},
+    }
+
+
+@app.post("/api/auth/logout")
+def auth_logout(user: dict = Depends(current_user)) -> dict:
+    """令牌是自包含的，服务端无法单条吊销 —— 前端删掉即可。
+
+    这个接口存在的意义是让前端有一个明确的"退出"动作可调，
+    审计由中间件记录，不在这里重复写。
+    """
+    return {"ok": True}
+
+
+@app.post("/api/auth/change_password")
+def auth_change_password(body: PasswordBody, user: dict = Depends(current_user)) -> dict:
+    email = str(user["email"])
+    row = _auth_row(email) or {}
+    if not auth_mod.verify_password(body.old_password, row.get("password_hash")):
+        raise HTTPException(status_code=400, detail="原密码不正确")
+    new = (body.new_password or "").strip()
+    if len(new) < 8:
+        raise HTTPException(status_code=422, detail="新密码至少 8 位")
+    if new == (body.old_password or ""):
+        raise HTTPException(status_code=422, detail="新密码不能与原密码相同")
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE dim_employee SET password_hash = :h WHERE email = :e"),
+                     {"h": auth_mod.hash_password(new), "e": email})
+    return {"ok": True, "msg": "密码已更新，请用新密码重新登录"}
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
@@ -636,7 +855,10 @@ def bootstrap(store: str | None = None,
 
 
 @app.post("/api/reload")
-def reload_cache() -> dict:
+def reload_cache(user: dict = Depends(current_user)) -> dict:
+    """清缓存重算。之前无认证，任何人可反复调用逼系统重算 —— 既越权也可当 DoS 用。"""
+    if user["role"] not in ("hq", "general_manager"):
+        raise HTTPException(status_code=403, detail="只有总部/总经理可清缓存")
     _dataset.cache_clear()
     _snapshot.cache_clear()
     _staff_names.cache_clear()      # 补录/改名后不重启也能生效
@@ -706,7 +928,12 @@ def anomaly_detail(anomaly_id: str, store: str, day: str | None = None,
         _ATTRIBUTION_CACHE[cache_key] = attribution
     assignees = al.recommend_assignees(tables, store, date.fromisoformat(snap["day"]),
                                        str(raw.get("类型", "")))
-    metric = next((m for m in snap["metrics"] if m["key"] == ANOMALY_TO_KEY.get(str(raw.get("指标键")))), None)
+    # snap["metrics"].key 是中文指标名，先按中文直接匹配；
+    # 旧数据的「指标键」是英文别名，才走 ANOMALY_TO_KEY 兜底。
+    _mk = str(raw.get("指标键") or "")
+    metric = (next((m for m in snap["metrics"] if m["key"] == _mk), None)
+              or next((m for m in snap["metrics"]
+                       if m["key"] == ANOMALY_TO_KEY.get(_mk)), None))
     # 处置轨迹 + 指派时长：详情页的「当前状态卡」「已等待」「处置轨迹」都靠它
     with engine.connect() as conn:
         hist = pd.read_sql(
@@ -805,10 +1032,45 @@ def anomaly_detail(anomaly_id: str, store: str, day: str | None = None,
                             and str(card["status"]).startswith("已指派")),
         }
 
+    # 趋势异常要单独回一份走势：现象区只显示"当日 vs 基线"，对持续下滑来说
+    # 那个 z 往往只有 -1σ，读起来像"没事"——必须把 10 日斜率摆出来才说得通。
+    trend = None
+    if str(raw.get("类型")) == "持续下滑":
+        _mk = str(raw.get("指标键") or "")
+        _sig = next((float(x.get("min_sigma") or 0) for x in al.METRIC_META
+                     if x["key"] == _mk), 0.0)
+        # 方向：到店率/成交率下跌为坏，交付周期上涨为坏
+        _better = str((raw.get("指标快照") or {}).get("方向")
+                      or ("down" if _mk == "交付周期" else "up"))
+        _h = raw_snap.get("history")
+        _t10 = al.trend_stats(_h, _mk, snap["day"], window=10, better=_better,
+                              min_sigma=_sig)
+        _t5 = al.trend_stats(_h, _mk, snap["day"], window=5, better=_better,
+                             min_sigma=_sig)
+        if _t10.get("可用"):
+            trend = {
+                "指标": _mk,
+                "方向": _better,
+                "单位": next((str(x.get("unit") or "") for x in al.METRIC_META
+                              if x["key"] == _mk), ""),
+                "有效天数": _t10["有效天数"], "恶化天数": _t10["恶化天数"],
+                "累计变化": _t10["累计变化"],
+                "起点": _t10["起点"], "终点": _t10["终点"],
+                "起点值": _t10["起点值"], "终点值": _t10["终点值"],
+                "前期中位数": _t10.get("前期中位数"),
+                "距前期σ": _t10.get("距前期σ"),
+                "短期": ({"恶化天数": _t5["恶化天数"],
+                          "累计变化": _t5["累计变化"]} if _t5.get("可用") else None),
+                "逐日": _t10.get("逐日") or [],
+            }
+
     return _clean({
         "card": card, "attribution": attribution, "assignees": assignees,
         "metric": metric, "baseline_label": snap["baseline_label"],
         "trail": trail, "assign_info": assign_info,
+        "wait": _wait_info(trail, anomaly_id, str(card["status"]),
+                           str(card.get("disposed_at") or "")),
+        "trend": trend,
         "all_staff": all_staff,
         "suggest_team": suggest_team,
         "suggest_text": _team_text(store, [s["员工编号"] for s in suggest_team], meta)
@@ -893,8 +1155,15 @@ def _threshold_suggestions(breakdown: list[dict], min_samples: int = 5,
 @app.get("/api/review/stats")
 def review_stats(days: int = 7, store: str | None = None,
                  user: dict = Depends(current_user)) -> dict:
+    # 店长只能看自己店。之前这里 store 是「传了就用、不传查全部」，
+    # 于是 s01 传 ?store=S07 能直接拿到 S07 的处置统计 —— 越权。
+    if store:
+        _require_store(store, user)
+    visible = _visible_stores(user)
+    # 店长没传 store 时锁到自己的店；总部/区域不传才是全店汇总
+    target = store or (visible[0] if len(visible) == 1 else None)
     start, end = _window(days)
-    disps = _dispositions_between(start, end, store)
+    disps = _dispositions_between(start, end, target)
 
     total = len(disps)
     done = int(disps["status_after"].astype(str).str.startswith("已完成").sum()) if total else 0
@@ -914,7 +1183,7 @@ def review_stats(days: int = 7, store: str | None = None,
                 spans.append((a2.iloc[0] - a1.iloc[0]).total_seconds() / 60)
         avg_minutes = round(sum(spans) / len(spans), 1) if spans else None
 
-    breakdown = _rule_breakdown(start, end, store)
+    breakdown = _rule_breakdown(start, end, target)
     return _clean({
         "range": {"start": start, "end": end, "days": days},
         "处置": {
@@ -937,6 +1206,12 @@ def review_stats(days: int = 7, store: str | None = None,
 # ---------- ④ 规则与例外 ----------
 @app.get("/api/rules")
 def rules(store: str | None = None, user: dict = Depends(current_user)) -> dict:
+    # 店长只能看自己店 —— 规则文本是全局的，但
+    # 各店阈值参数（store_configs）和门店清单（stores）都是「别店的数据」，
+    # 严格隔离就必须一起过滤，否则等于把其他门店的存在和参数都告诉他。
+    if store:
+        _require_store(store, user)
+    visible = set(_visible_stores(user))
     with engine.connect() as conn:
         rl = [dict(r._mapping) for r in conn.execute(text(
             "SELECT rule_code, name, metric_key, expr, threshold, extra_json, "
@@ -948,6 +1223,12 @@ def rules(store: str | None = None, user: dict = Depends(current_user)) -> dict:
             "FROM dim_param ORDER BY store_id"), conn)
         st_ = [dict(r._mapping) for r in conn.execute(text(
             "SELECT store_id, name, region, active FROM dim_store ORDER BY store_id"))]
+
+    # 门店清单按可见范围过滤
+    st_ = [s for s in st_ if str(s.get("store_id")) in visible]
+    # 参数表：本店 + DEFAULT（全局兜底，用户需要知道生效值）
+    if not prm.empty:
+        prm = prm[prm["store_id"].astype(str).isin(visible | {"DEFAULT"})]
 
     # 长表 → 宽表，字段名对齐需求文档的 system_configs 视图
     configs: list[dict] = []
@@ -1004,7 +1285,16 @@ def human_review_list(days: int = 7, user: dict = Depends(current_user)) -> dict
 
 
 @app.post("/api/human_review")
-def human_review(body: HumanReviewRequest, db: Session = Depends(get_db)) -> dict:
+def human_review(body: HumanReviewRequest, db: Session = Depends(get_db),
+                 user: dict = Depends(current_user)) -> dict:
+    """人审：批准/驳回经验、采纳阈值建议。
+
+    ⚠️ 之前这里没有 `Depends(current_user)` —— 任何人不带身份就能提交审批意见，
+    等于把「谁能改规则」这道闸门整个拿掉了。审批类接口必须认证 + 限角色。
+    """
+    if user["role"] not in ("hq", "general_manager", "auditor"):
+        raise HTTPException(status_code=403,
+                            detail="只有总部/总经理/审计可提交人审结论")
     if body.target == "experience":
         if body.exp_id is None:
             raise HTTPException(status_code=422, detail="target=experience 时 exp_id 必填")
@@ -1125,7 +1415,8 @@ def assign_anomaly(anomaly_id: str, body: AssignRequest, store: str, day: str,
 
     return _write_disposition(db, anomaly_id, store, day, "已指派",
                               owner, role, body.reason,
-                              expected=body.expected_status, team=team)
+                              expected=body.expected_status, team=team,
+                              operator=str(user.get("name") or user.get("email") or ""))
 
 
 @app.get("/api/dispositions")
@@ -1150,7 +1441,8 @@ def list_dispositions(store: str, day: str | None = None,
 def _write_disposition(db: Session, anomaly_id: str, store: str, day: str,
                        action: str, owner: str, role: str, reason: str,
                        expected: str | None = None,
-                       team: list[str] | None = None) -> dict:
+                       team: list[str] | None = None,
+                       operator: str = "") -> dict:
     """所有处置动作的唯一写入口：写 t_disposition + 同步 t_anomaly_log.status。
 
     expected 是乐观锁：页面渲染时看到的状态。两个浏览器同时操作时，
@@ -1258,11 +1550,107 @@ def _write_disposition(db: Session, anomaly_id: str, store: str, day: str,
         log.status = after
     db.commit()
     db.refresh(rec)
-    return _clean({
+    out = _clean({
         "ok": True, "id": rec.id, "anomaly_id": rec.anomaly_id, "action": rec.action,
         "owner": rec.owner, "team": team, "status_before": rec.status_before,
         "status_after": rec.status_after, "at": rec.at,
     })
+
+    # ---- 飞书处置同步：指派 / 撤销都发到群 ----
+    # 必须放在 commit 之后：通知失败不能让已落库的处置回滚。
+    # 这里同步调用（飞书 10s 超时），失败只记进返回值，不影响主流程成功。
+    try:
+        out["feishu"] = _sync_disposition_to_feishu(
+            db, anomaly_id, store, day, action, owner, team, reason,
+            operator=operator,
+        )
+    except fs.GroupNotBound as exc:
+        # 门店没绑群不是错误，是不该发 —— 处置照样成功，只是不播报
+        out["feishu"] = {"ok": True, "skipped": "group-not-bound", "detail": str(exc)}
+    except Exception as exc:
+        out["feishu"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    return out
+
+
+def _sync_disposition_to_feishu(db: Session, anomaly_id: str, store: str,
+                                day: str, action: str, owner: str,
+                                team: list[str], reason: str,
+                                operator: str = "") -> dict:
+    """指派 → 发卡；撤销指派 → 真撤回原消息或发覆盖声明。
+
+    开关 `FEISHU_SYNC_DISPOSITION=false` 可关掉，默认开。
+    webhook 通道无法撤回消息，只能再发一张「已撤销」的声明卡，
+    让群里后看到的人不按旧卡执行。这是个人版飞书的硬限制，不是降级偷懒。
+    """
+    if (os.getenv("FEISHU_SYNC_DISPOSITION") or "true").strip().lower() in ("0", "false", "no"):
+        return {"ok": True, "skipped": "disabled"}
+
+    names = _staff_names(store)
+    owner_name = names.get(owner or "", "") or (owner or "未登记")
+    team_names = [names.get(x, "") or x for x in (team or [])] or [owner_name]
+
+    if action == "已指派":
+        card = fs.assignment_card(
+            anomaly_id=anomaly_id, store_id=store, day=day,
+            type_=_anomaly_type(db, anomaly_id) or "经营异常",
+            owner_name=owner_name, team_names=team_names,
+            operator=operator, reason=reason,
+        )
+        sent = fs.deliver(card, store_id=store)
+        msg_id = str(sent.get("message_id") or "")
+        db.add(FeishuMessage(
+            anomaly_id=anomaly_id, message_id=msg_id or None,
+            chat_id=str(sent.get("chat_id") or ""),
+            # webhook 通道没有 chat_id，用群名（别名）记住发到哪了
+            channel_ref=str(sent.get("alias") or ""),
+            channel=str(sent.get("channel") or ("webhook" if not msg_id else "app")),
+            kind="assign", recalled=0,
+            at=datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+        db.commit()
+        return {"ok": bool(sent.get("ok")), "action": "assign",
+                "channel": sent.get("channel"), "message_id": msg_id}
+
+    if action == "撤销指派":
+        prev = db.scalars(
+            select(FeishuMessage).where(FeishuMessage.anomaly_id == anomaly_id,
+                                        FeishuMessage.kind == "assign",
+                                        FeishuMessage.recalled == 0)
+            .order_by(FeishuMessage.id.desc()).limit(1)).first()
+        mid = str(prev.message_id or "") if prev else ""
+
+        recalled = False
+        if mid:
+            r = fs.recall_message(mid)
+            recalled = bool(r.get("ok"))
+            if prev is not None:
+                prev.recalled = 1 if recalled else 0
+                db.commit()
+
+        # webhook 没有 message_id / 真撤回失败 → 发一张覆盖声明
+        if not recalled:
+            card = fs.unassign_card(
+                anomaly_id=anomaly_id, store_id=store, day=day,
+                type_=_anomaly_type(db, anomaly_id) or "经营异常",
+                owner_name=owner_name, operator=operator, reason=reason,
+                original_message_id=mid)
+            # 覆盖声明必须回到**原群**：优先用上次记录的群名，没有才按门店路由
+            sent = fs.deliver(card, store_id=store,
+                              alias=str(getattr(prev, "channel_ref", "") or ""))
+            return {"ok": bool(sent.get("ok")), "action": "unassign",
+                    "mode": "overlay", "channel": sent.get("channel"),
+                    "alias": sent.get("alias"),
+                    "original_recalled": False}
+        return {"ok": True, "action": "unassign", "mode": "recalled",
+                "original_recalled": True, "message_id": mid}
+
+    return {"ok": True, "skipped": f"action={action}"}
+
+
+def _anomaly_type(db: Session, anomaly_id: str) -> str:
+    """从异常留档的 title 取类型（如「到店异常」），取不到返回空由调用方兜底。"""
+    row = db.scalars(
+        select(AnomalyLog).where(AnomalyLog.anomaly_id == anomaly_id).limit(1)).first()
+    return str(row.title or "") if row else ""
 
 
 # ---------- 趋势（下一阶段前端画图用） ----------
@@ -1321,7 +1709,8 @@ def create_disposition(body: DispositionRequest, db: Session = Depends(get_db),
             pass
     return _write_disposition(db, body.anomaly_id, body.store_id, body.biz_date,
                               body.action, body.owner, body.role, body.reason,
-                              expected=body.expected_status)
+                              expected=body.expected_status,
+                              operator=str(user.get("name") or user.get("email") or ""))
 
 
 @app.get("/api/snapshot")
@@ -1429,6 +1818,7 @@ def whoami(user: dict = Depends(current_user)) -> dict:
         "role_label": ROLE_LABEL.get(user["role"], user["role"]),
         "store_id": user.get("store_id"), "stores": _visible_stores(user),
         "trust_cf_access": TRUST_CF_ACCESS, "identity_source": user.get("_source"),
+        "auth_mode": auth_mod.auth_mode(),
     })
 
 
@@ -1449,11 +1839,22 @@ def access_log(limit: int = 100, user: dict = Depends(current_user)) -> dict:
 
 
 @app.get("/api/employees")
-def employees() -> dict:
+def employees(user: dict = Depends(current_user)) -> dict:
+    """员工账号清单。
+
+    ⚠️ 必须带身份 + 按门店过滤。之前这里没有 `Depends(current_user)`，
+    任何人（连身份头都不需要）都能拉到全部账号的邮箱、角色和所属门店 ——
+    这是最直白的一类越权，且和「店长只能看自己店」直接冲突。
+    """
+    visible = set(_visible_stores(user))
+    scope_all = ROLE_SCOPE.get(str(user.get("role"))) == "all"
     with engine.connect() as conn:
         rows = [dict(r._mapping) for r in conn.execute(text(
             "SELECT email, name, role, store_id, active FROM dim_employee "
             "ORDER BY role, email"))]
+    if not scope_all:
+        # 店长只看本店；store_id 为空的（总部/审计/区域）不返回
+        rows = [r for r in rows if str(r.get("store_id") or "") in visible]
     for r in rows:
         r["role_label"] = ROLE_LABEL.get(str(r["role"]), str(r["role"]))
     return _clean({"items": rows})
@@ -1740,7 +2141,8 @@ UPLOAD_SPEC = {
 
 
 @app.get("/api/upload/spec")
-def upload_spec() -> dict:
+def upload_spec(user: dict = Depends(current_user)) -> dict:
+    """上传规范（表结构，不含数据）。统一要求身份，避免无认证接口成为探测入口。"""
     return {"tables": {k: {"label": v["label"], "cols": v["cols"]}
                        for k, v in UPLOAD_SPEC.items()}}
 
@@ -2104,7 +2506,7 @@ def agent_briefing(anomaly_id: str, store: str, day: str | None = None,
             "员工编号", "岗位", "资质等级", "得分", "匹配理由")} for c in cands[:3]],
         "evidence": [{"text": e.get("text"), "similarity": e.get("similarity"),
                       "metadata": e.get("metadata")} for e in evidence],
-        "attribution": {"归因": att.get("归因"), "置信度": conf,
+        "attribution": {"归因": att.get("归因"), "白话": att.get("白话"), "置信度": conf,
                         "证据": (att.get("证据") or [])[:3]},
         "trail": (detail.get("trail") or [])[-5:],
         "llm_available": _llm_cfg() is not None,
@@ -2168,7 +2570,8 @@ def _apply_feishu_action(ev: dict) -> str:
                 db, ev["anomaly_id"], ev["store_id"], ev["biz_date"],
                 ev["disposition"], ev.get("owner", ""), "feishu",
                 f"飞书卡片操作（{ev.get('operator') or '未知用户'}）",
-                expected=ev.get("expected"))
+                expected=ev.get("expected"),
+                operator=f"飞书·{ev.get('operator') or '未知用户'}")
             result = str(out.get("msg") or out.get("status_after") or "ok")[:255]
         except HTTPException as exc:
             db.rollback()
@@ -2227,13 +2630,12 @@ def feishu_preview(anomaly_id: str, store: str, day: str | None = None,
     kind: alert / daily / urge
     """
     if kind == "daily":
-        stats = dashboard_stats(store, day, lookback, user)
-        metrics = [{"name": m.get("name"), "value": m.get("value"),
-                    "baseline": m.get("baseline"), "delta_pct": m.get("delta_pct"),
-                    "issue": m.get("issue")}
-                   for m in (stats.get("metrics") or [])]
-        card = fs.daily_card(store_id=store, day=stats.get("day") or (day or ""),
-                             metrics=metrics, anomaly_count=stats.get("total"),
+        # 预览必须和定时任务发的是同一份数据 —— 走 _build_snapshot，
+        # 而不是另算一份精简结构（那样预览永远比真发的"干净"，看不出问题）。
+        snap = _build_snapshot(store, day, lookback)
+        card = fs.daily_card(store_id=store, day=str(snap["day"]),
+                             metrics=snap.get("metrics", []),
+                             anomalies=snap.get("anomalies", []),
                              web_path="/")
         return {"ok": True, "kind": "daily", "card": card,
                 "webhook_body": fs.webhook_payload(card)}
@@ -2254,16 +2656,9 @@ def feishu_preview(anomaly_id: str, store: str, day: str | None = None,
             waited_minutes=int(info.get("minutes") or 0), web_path="/")
     else:
         rec = agg.get("首选") or ""
-        # 卡片里要写"投诉激增 5 件（偏离基线 +2043%）"，单位必须按指标换算：
-        # 比率型存的是小数（0.85），直接拼会变成"0.85%"
-        _unit_raw = str((detail.get("metric") or {}).get("unit") or "")
-        _val = card.get("value")
-        if _unit_raw == "pct" and _val is not None:
-            try:
-                _val = round(float(_val) * 100, 1)
-            except (TypeError, ValueError):
-                pass
-        _unit = {"pct": "%", "day": " 天", "count": " 件"}.get(_unit_raw, "")
+        # 单位原样交给卡片层（pct/day/rate/count），由 fmt_value 统一换算：
+        # 这里先乘 100 再拼 "%" 的旧写法，等于把单位规则拆到两个地方维护。
+        _unit = str((detail.get("metric") or {}).get("unit") or "")
         _advice = ((detail.get("attribution") or {}).get("建议") or [""])[0]
         _info = detail.get("assign_info") or {}
         # 推荐人写成"叶强（客服 · 早班）"：卡片要发给店长看，工号没意义
@@ -2271,19 +2666,21 @@ def feishu_preview(anomaly_id: str, store: str, day: str | None = None,
         payload = fs.alert_card(
             anomaly_id=card["id"], store_id=card["store_id"], day=card["day"],
             type_=str(card.get("type") or ""), severity=str(card.get("severity") or "中"),
-            reason=str(card.get("reason") or ""), value=_val,
+            reason=str(card.get("reason") or ""), value=card.get("value"),
             baseline=card.get("baseline"), z=card.get("z"),
             delta_pct=card.get("delta_pct"), unit=_unit,
             recommend_id=str(rec), recommend_name=_rec_name,
             status=str(card.get("status") or "待处理"), web_path="/",
             advice=str(_advice).rstrip("。；; "),
-            team_text=str(_info.get("team_text") or ""))
+            team_text=str(_info.get("team_text") or ""),
+            plain=str((detail.get("attribution") or {}).get("白话") or ""))
     return {"ok": True, "kind": kind, "card": payload,
             "webhook_body": fs.webhook_payload(payload)}
 
 
 class TestCardIn(BaseModel):
     chat_id: str | None = Field(default=None, max_length=64)
+    alias: str | None = Field(default=None, max_length=64)   # 群名（webhook 别名）
     anomaly_id: str | None = Field(default=None, max_length=48)
     store_id: str | None = Field(default=None, max_length=16)
     biz_date: str | None = Field(default=None, max_length=10)
@@ -2304,6 +2701,24 @@ def feishu_status(user: dict = Depends(current_user)) -> dict:
         st["channel"] = "wss-未连接"
         st["hint"] = ("长连接未建立：先看 app_id/secret 是否配置、是否 pip install lark-oapi、"
                       "飞书开放平台「事件与回调」是否选了长连接并订阅 card.action.trigger")
+    # 已配置的群：别名就是群名，tail 用来和飞书界面里的人对上号
+    groups = [{"alias": a, "tail": u[-8:], "store": a if a.upper().startswith("S") else ""}
+              for a, u in fs.webhooks().items()]
+    default_hook = fs.webhook_url()
+    # 默认群和某个门店群是同一个地址时不要重复列，否则界面上会以为配了三个群
+    if (default_hook and default_hook not in set(fs.webhooks().values())
+            and not any(g["alias"].upper() == "DEFAULT" for g in groups)):
+        groups.append({"alias": "DEFAULT", "tail": default_hook[-8:], "store": ""})
+    st["groups"] = groups
+    st["group_count"] = len(groups)
+    # 接管范围与「有数据但没群」的门店，一眼看出为什么某个群收不到某店
+    try:
+        all_stores = [str(x).upper() for x in _store_ids()]
+    except Exception:
+        all_stores = []
+    bound = {g["alias"].upper() for g in groups if g.get("store")}
+    st["push_stores"] = fs.push_stores()
+    st["unbound"] = [s for s in all_stores if s not in bound]
     return st
 
 
@@ -2316,15 +2731,17 @@ def feishu_test_card(body: TestCardIn | None = None,
     传了就会真正绑定这条异常，点「确认指派」会落库。
     """
     b = body or TestCardIn()
+    if b.store_id:
+        _require_store(b.store_id, user)
+    # 指定群名时不需要 chat_id：webhook 通道按别名找群，测试卡就该能精确投递
     chat = (b.chat_id or fs.default_chat_id() or "").strip()
-    if not chat:
+    if not chat and not b.alias and not fs.webhooks():
         raise HTTPException(
             status_code=400,
             detail="缺 chat_id：请求体传 chat_id，或在 .env 配 SENTINEL_FEISHU_CHAT_ID=oc_...")
-    if b.store_id:
-        _require_store(b.store_id, user)
     try:
-        out = fs.send_test_card(chat, anomaly_id=(b.anomaly_id or ""),
+        out = fs.send_test_card(chat, alias=(b.alias or ""),
+                                anomaly_id=(b.anomaly_id or ""),
                                 store_id=(b.store_id or ""),
                                 biz_date=(b.biz_date or ""))
     except RuntimeError as exc:            # 配置缺失/未装 SDK：是配置问题，不是 5xx
@@ -2333,9 +2750,10 @@ def feishu_test_card(body: TestCardIn | None = None,
         raise HTTPException(status_code=502,
                             detail=f"发送失败：{type(exc).__name__}: {exc}")
     return {**out,
-            "msg": ("已发送到群（自定义机器人通道，按钮为跳转链接）"
-                    if out.get("channel") == "webhook" else
-                    "已发送。去群里点按钮，后端终端应出现 [feishu] 收到卡片回调")}
+            "msg": (f"已发送到「{out.get('alias') or '默认'}」群"
+                    + ("（自定义机器人通道，按钮为跳转链接）"
+                       if out.get("channel") == "webhook" else
+                       "，去群里点按钮，后端终端应出现 [feishu] 收到卡片回调"))}
 
 
 # ============================================================
@@ -2478,7 +2896,8 @@ def _archive_outcome(db: Session, *, anomaly_id: str, store_id: str, biz_date: s
     out = _write_disposition(db, anomaly_id, store_id, biz_date,
                              "已完成", "", str(user.get("role") or ""),
                              "确认完成并提交处理归档",
-                             expected=expected_status)
+                             expected=expected_status,
+                             operator=str(user.get("name") or user.get("email") or ""))
     db.commit()
     db.refresh(row)
 
