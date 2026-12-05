@@ -44,14 +44,22 @@ def cn_date(d, with_week: bool = False, short: bool = False) -> str:
 
 
 def fmt_value(value, unit: str) -> str:
-    """按指标类型格式化展示值（百分比 / 天数 / 件数）。"""
+    """按指标类型格式化展示值（百分比 / 天数 / 件数 / 每百单）。
+
+    单位不认识时**不能**退回"天"：投诉率 15.5 会变成"15.5 天"，
+    这种错在页面上比不显示单位更糟 —— 店长会照着错单位念数。
+    """
     if _nan(value):
         return "—"
     if unit == "pct":
         return f"{value:.1%}"
     if unit == "count":
         return f"{value:.0f} 件"
-    return f"{value:.1f} 天"
+    if unit == "rate":
+        return f"{value:.1f} 件/百单"
+    if unit == "day":
+        return f"{value:.1f} 天"
+    return f"{value:g}"
 
 
 def fmt_baseline(value, unit: str) -> str:
@@ -61,7 +69,11 @@ def fmt_baseline(value, unit: str) -> str:
         return f"{value:.1%}"
     if unit == "count":
         return f"{value:.2f} 件"
-    return f"{value:.1f} 天"
+    if unit == "rate":
+        return f"{value:.2f} 件/百单"
+    if unit == "day":
+        return f"{value:.1f} 天"
+    return f"{value:g}"
 
 
 def render_metric_card(m: dict) -> None:
