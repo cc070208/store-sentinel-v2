@@ -21,7 +21,7 @@ from frontend.ui_components import cn_date, fmt_baseline, fmt_value, render_metr
 
 # 归因的大白话口径只有一份（engine/plain_cn.py 是纯字典，不拉 pandas）。
 # 前端只做展示，翻译这件事统一在后端做，飞书卡片和页面才不会两种说法。
-from engine.plain_cn import plain_cause, plain_term
+from engine.plain_cn import plain_cause, plain_term, fix_subject
 
 st.set_page_config(page_title="门店经营异常哨兵", layout="wide")
 ui_theme.inject()
@@ -760,7 +760,7 @@ def _sec(title: str, note: str = "") -> None:
 
 
 def _verdict_strip(att: dict, srows: list[dict], scan: dict, n_adv: int,
-                   sev: str) -> None:
+                   sev: str, atype: str = "", metric_key: str = "") -> None:
     """结论条：先用一句大白话讲清「到底出了什么事」，技术标签退到第二行。
 
     参考 Sentry / Datadog 的告警详情 —— 顶部永远是「是什么 + 关键证据 chips」，
@@ -775,6 +775,7 @@ def _verdict_strip(att: dict, srows: list[dict], scan: dict, n_adv: int,
     import html as _html
     cause = str(att.get("归因") or "")
     plain = str(att.get("白话") or "").strip() or plain_cause(cause)
+    plain = fix_subject(plain, atype, metric_key)
     conf = float(att.get("置信度") or 0)
     engine = str(att.get("引擎") or "")
     hit = [r for r in srows if str(r.get("判定")) == "恶化"
@@ -1609,7 +1610,9 @@ def _detail_body(card: dict, detail: dict, unit: str) -> None:
     left, right = st.columns([7, 3], gap="large")
 
     with left:
-        _verdict_strip(att, srows, scan, len(adv), sev)
+        _verdict_strip(att, srows, scan, len(adv), sev,
+                       str(card.get("type") or ""),
+                       str((detail.get("metric") or {}).get("label") or ""))
         _sec("现象", "客观数字，不含判断")
         _phenomenon(card, metric, unit, detail.get("trend"))
         # 建议动作放在排查表之前：店长打开详情是为了决定「做什么、派给谁」，

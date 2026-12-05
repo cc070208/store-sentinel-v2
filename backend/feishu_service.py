@@ -27,9 +27,9 @@ from urllib.parse import quote
 # 卡片文案也用同一份大白话口径：异常依据是规则引擎产的，本体带 σ/基线 这类词，
 # 直接贴进群里等于让店长再看一遍天书。
 try:
-    from engine.plain_cn import plain_term
+    from engine.plain_cn import plain_term, fix_subject
 except ImportError:                                   # 以顶层模块方式导入时
-    from plain_cn import plain_term
+    from plain_cn import plain_term, fix_subject
 
 # 允许单独 import 本模块（跑脚本/发测试卡片）时也能读到 .env；
 # 不依赖调用方先去 import shared.database 顺带触发 load_dotenv
@@ -207,7 +207,9 @@ def alert_card(*, anomaly_id: str, store_id: str, day: str, type_: str,
     # 群里第一眼要看到"到底怎么回事"，所以大白话放在触发依据前面；
     # 触发依据是复核用的数字，往下放一行。
     if plain:
-        lines.append(f"**最可能的原因**：{plain}")
+        # 模型偶尔会把报警主语写错（投诉激增写成"投诉处理变慢"），
+        # 进群前按本次告警类型纠正，和页面结论条保持同一句话。
+        lines.append(f"**最可能的原因**：{fix_subject(plain, type_)}")
     lines.append(f"**触发依据**：{reason}")
     if value is not None or baseline is not None:
         # 不写「偏离 -6%」这种要二次换算的写法：直接说"平时多少、差多少"
