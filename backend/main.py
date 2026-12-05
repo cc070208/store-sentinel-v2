@@ -2275,6 +2275,38 @@ def llm_get(user: dict = Depends(current_user)) -> dict:
     }
 
 
+@app.get("/api/jobs/status")
+def jobs_status(user: dict = Depends(current_user)) -> dict:
+    """定时推送的运行时状态：跑没跑、开没开、上次什么时候发的。
+
+    店长的疑问是"到底会不会往群里发"，只有把运行状态摆出来才答得上；
+    在此之前页面只有群配置，看着像配好了就一定在发。
+    """
+    from backend import scheduler
+    return _clean(scheduler.status())
+
+
+class JobFlagIn(BaseModel):
+    key: str = Field(min_length=1, max_length=16)
+    enabled: bool
+
+
+@app.post("/api/jobs/flag")
+def jobs_set_flag(body: JobFlagIn, user: dict = Depends(current_user)) -> dict:
+    """开关晨报 / 催办 / 高危。只允许总部改 —— 推送范围影响所有门店。"""
+    if user["role"] != "hq":
+        raise HTTPException(status_code=403, detail="只有总部角色可以修改推送开关")
+    from backend import scheduler
+    try:
+        flags = scheduler.set_flag(body.key, body.enabled,
+                                   operator=str(user.get("email") or ""))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"ok": True, "flags": flags,
+            "msg": f'已{"开启" if body.enabled else "关闭"}'
+                   f'{scheduler.JOBS[body.key][0]}推送'}
+
+
 @app.put("/api/llm/config")
 def llm_put(body: LlmConfigIn, db: Session = Depends(get_db),
             user: dict = Depends(current_user)) -> dict:
