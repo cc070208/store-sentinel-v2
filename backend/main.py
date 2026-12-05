@@ -2630,13 +2630,12 @@ def feishu_preview(anomaly_id: str, store: str, day: str | None = None,
     kind: alert / daily / urge
     """
     if kind == "daily":
-        stats = dashboard_stats(store, day, lookback, user)
-        metrics = [{"name": m.get("name"), "value": m.get("value"),
-                    "baseline": m.get("baseline"), "delta_pct": m.get("delta_pct"),
-                    "issue": m.get("issue")}
-                   for m in (stats.get("metrics") or [])]
-        card = fs.daily_card(store_id=store, day=stats.get("day") or (day or ""),
-                             metrics=metrics, anomaly_count=stats.get("total"),
+        # 预览必须和定时任务发的是同一份数据 —— 走 _build_snapshot，
+        # 而不是另算一份精简结构（那样预览永远比真发的"干净"，看不出问题）。
+        snap = _build_snapshot(store, day, lookback)
+        card = fs.daily_card(store_id=store, day=str(snap["day"]),
+                             metrics=snap.get("metrics", []),
+                             anomalies=snap.get("anomalies", []),
                              web_path="/")
         return {"ok": True, "kind": "daily", "card": card,
                 "webhook_body": fs.webhook_payload(card)}
@@ -2657,16 +2656,9 @@ def feishu_preview(anomaly_id: str, store: str, day: str | None = None,
             waited_minutes=int(info.get("minutes") or 0), web_path="/")
     else:
         rec = agg.get("首选") or ""
-        # 卡片里要写"投诉激增 5 件（偏离基线 +2043%）"，单位必须按指标换算：
-        # 比率型存的是小数（0.85），直接拼会变成"0.85%"
-        _unit_raw = str((detail.get("metric") or {}).get("unit") or "")
-        _val = card.get("value")
-        if _unit_raw == "pct" and _val is not None:
-            try:
-                _val = round(float(_val) * 100, 1)
-            except (TypeError, ValueError):
-                pass
-        _unit = {"pct": "%", "day": " 天", "count": " 件"}.get(_unit_raw, "")
+        # 单位原样交给卡片层（pct/day/rate/count），由 fmt_value 统一换算：
+        # 这里先乘 100 再拼 "%" 的旧写法，等于把单位规则拆到两个地方维护。
+        _unit = str((detail.get("metric") or {}).get("unit") or "")
         _advice = ((detail.get("attribution") or {}).get("建议") or [""])[0]
         _info = detail.get("assign_info") or {}
         # 推荐人写成"叶强（客服 · 早班）"：卡片要发给店长看，工号没意义
@@ -2674,7 +2666,7 @@ def feishu_preview(anomaly_id: str, store: str, day: str | None = None,
         payload = fs.alert_card(
             anomaly_id=card["id"], store_id=card["store_id"], day=card["day"],
             type_=str(card.get("type") or ""), severity=str(card.get("severity") or "中"),
-            reason=str(card.get("reason") or ""), value=_val,
+            reason=str(card.get("reason") or ""), value=card.get("value"),
             baseline=card.get("baseline"), z=card.get("z"),
             delta_pct=card.get("delta_pct"), unit=_unit,
             recommend_id=str(rec), recommend_name=_rec_name,

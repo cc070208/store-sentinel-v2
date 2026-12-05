@@ -81,12 +81,12 @@ def job_daily(force: bool = False, stores: list[str] | None = None) -> dict:
         try:
             snap = _build_snapshot(store, None, 7)
             cards = snap["anomalies"]
-            metrics = [{"name": m.get("label") or m.get("key"),
-                        "value": m.get("value"), "baseline": m.get("baseline"),
-                        "delta_pct": m.get("delta_pct"), "issue": ""}
-                       for m in snap.get("metrics", [])]
+            # 直接把快照指标交给卡片层：它自带 value/baseline/unit/z/better，
+            # 格式化与"哪一项越界"的判断都在 feishu_service 里做，
+            # 调度器只负责取值，不再自己拼一份半成品字段（拼丢 unit 就会打印裸浮点）。
             card = fs.daily_card(store_id=store, day=str(snap["day"]),
-                                 metrics=metrics, anomaly_count=len(cards))
+                                 metrics=snap.get("metrics", []),
+                                 anomalies=cards)
             out = fs.deliver(card, store_id=store)
             done.append({"store": store, "alias": out.get("alias")})
         except Exception as exc:
@@ -217,7 +217,7 @@ def job_high(force: bool = False) -> dict:
                     anomaly_id=str(c["id"]), store_id=store, day=str(snap["day"]),
                     type_=str(c.get("type") or "经营异常"), severity="高",
                     reason=str(c.get("reason") or ""), value=c.get("value"),
-                    baseline=c.get("baseline"), z=c.get("z"),
+                    baseline=c.get("baseline"), z=c.get("z"), unit=str(c.get("unit") or ""),
                     delta_pct=c.get("delta_pct"), status=str(c.get("status") or "待处理"),
                     recommend_id=str(c.get("assignee") or ""),
                     recommend_name=str(c.get("assignee_name") or ""),
