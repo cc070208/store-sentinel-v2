@@ -19,23 +19,28 @@ import frontend.api_client as api
 from frontend import ui_theme
 from frontend.ui_components import cn_date, fmt_baseline, fmt_value, render_metric_card
 
+# 归因的大白话口径只有一份（engine/plain_cn.py 是纯字典，不拉 pandas）。
+# 前端只做展示，翻译这件事统一在后端做，飞书卡片和页面才不会两种说法。
+from engine.plain_cn import plain_cause, plain_term
+
 st.set_page_config(page_title="门店经营异常哨兵", layout="wide")
 ui_theme.inject()
 
 NAV_LABELS = {
-    "today": "🚨 昨日异常",
+    "today": "🚨 异常处置",
     "agent": "🤖 Agent 工作台",
     "week": "📈 每周复盘",
-    "rules": "⚙️ 规则 · 例外",
-    "review": "🧑‍⚖️ 人审表",
-    "fb": "🗣️ 反馈记录",
-    "oa": "📤 OA 回传",
-    "health": "🧾 数据与留痕",
+    "review": "🧑‍⚖️ 人审与审批",
+    "rules": "⚙️ 规则与例外",
+    "fb": "🗂️ 处置留痕",
+    "oa": "📤 飞书协同",
+    "health": "🧾 数据体检",
     "settings": "⚙️ 系统配置",
 }
 
 SEV_CLS = {"高": "high", "中": "mid", "低": "low"}
-ANOMALY_TO_KEY = {"到店率": "arrival", "交付周期": "cycle",
+ANOMALY_TO_KEY = {"到店率": "arrival", "成交率": "deal", "交付周期": "cycle",
+                  "投诉率": "rate", "投诉处理时长": "duration",
                   "投诉滞留": "linger", "投诉件数": "count"}
 METRIC_DEFAULTS = {"hint": "", "better": "up", "unit": "day", "note": "", "issue": "",
                    "delta": None, "delta_pct": None, "z": None, "baseline": None,
@@ -72,6 +77,84 @@ def _flash() -> None:
         (st.success if kind == "success" else st.warning)(text)
 
 
+# ---------------------------------------------------------------- 设计系统
+# 四个组件撑起所有页面：顶栏（全局上下文）、页头、KPI 行、空状态。
+# 各页只填内容，不再各自决定标题多大、卡片多高 —— 那是"每页一个产品"的来源。
+def _page_head(title: str, desc: str = "",
+               chips: list[tuple[str, str]] | None = None) -> None:
+    """页面头：标题 + 一句说明 + 右侧状态 chips（tone: ok/warn/bad/info）。"""
+    import html as _html
+    chip_html = "".join(
+        f'<span class="pg-chip {tone or ""}">{_html.escape(str(t))}</span>'
+        for t, tone in (chips or []))
+    st.markdown(
+        '<div class="pg-head"><div>'
+        f'<div class="pg-title">{_html.escape(title)}</div>'
+        + (f'<div class="pg-desc">{_html.escape(desc)}</div>' if desc else "")
+        + f'</div><div class="pg-chips">{chip_html}</div></div>',
+        unsafe_allow_html=True)
+
+
+def _kpi_row(items: list[dict]) -> None:
+    """一行 KPI：value / label / sub(可选) / tone(可选 bad|warn|ok|info|mute)。"""
+    import html as _html
+    cards = []
+    for it in items:
+        sub = it.get("sub")
+        cards.append(
+            f'<div class="pg-kpi"><div class="pg-kpi-v {it.get("tone") or ""}">'
+            f'{_html.escape(str(it.get("value")))}</div>'
+            f'<div class="pg-kpi-l">{_html.escape(str(it.get("label") or ""))}</div>'
+            + (f'<div class="pg-kpi-s">{_html.escape(str(sub))}</div>' if sub else "")
+            + "</div>")
+    st.markdown(f'<div class="pg-kpis">{"".join(cards)}</div>', unsafe_allow_html=True)
+
+
+def _empty(title: str, hint: str = "") -> None:
+    """空状态：说清"为什么空 + 下一步做什么"，比一行蓝色 info 更像个系统。"""
+    import html as _html
+    st.markdown(
+        f'<div class="pg-empty"><div class="pg-empty-t">{_html.escape(title)}</div>'
+        + (f'<div class="pg-empty-h">{_html.escape(hint)}</div>' if hint else "")
+        + "</div>", unsafe_allow_html=True)
+
+
+def _login_page(msg: str = "") -> None:
+    """登录页。AUTH_MODE=token 下的唯一入口。
+
+    登录成功只做三件事：存 token、存 email、清缓存。
+    存 email 是为了让请求头里也有 X-User-Email —— token 模式后端不看它，
+    但切回 header 模式调试时还能用。
+    """
+    st.markdown("## 🛰️ 门店经营异常哨兵")
+    st.caption("请使用门店账号登录")
+    if msg:
+        st.warning(msg)
+    with st.form("login_form"):
+        _email = st.text_input("账号", placeholder="例如 s01@local")
+        _pwd = st.text_input("密码", type="password")
+        _ok = st.form_submit_button("登录", type="primary")
+    if not _ok:
+        return
+    if not _email.strip() or not _pwd:
+        st.error("请输入账号和密码")
+        return
+    try:
+        out = api.login(_email.strip(), _pwd)
+    except api.APIError as exc:
+        st.error(str(exc))
+        return
+    except Exception as exc:                  # 后端不可达等
+        st.error(f"登录请求失败：{type(exc).__name__}: {exc}")
+        return
+    st.session_state["token"] = out.get("token")
+    _u = out.get("user") or {}
+    st.session_state["email"] = _u.get("email")
+    st.session_state["login_name"] = _u.get("name")
+    st.cache_data.clear()
+    st.rerun()
+
+
 # ============================================================
 # 深链：飞书卡片按钮 -> /k?k=口令&n=ANM-xxx -> /?anomaly=ANM-xxx&store=S01
 # ------------------------------------------------------------
@@ -88,12 +171,33 @@ if _WANT_ANOMALY:
 
 
 # ============================================================
+# 登录门（必须在任何业务接口之前）
+# ------------------------------------------------------------
+# AUTH_MODE=token 时后端只认 Authorization: Bearer，没有它一律 401。
+# 登录页因此要挡在 bootstrap / employees 之前，否则用户先看到一堆报错。
+# ============================================================
+try:
+    _auth_mode = api.get_auth_mode()
+except Exception:
+    _auth_mode = {"mode": "header", "login_required": False}
+_LOGIN_REQUIRED = bool(_auth_mode.get("login_required"))
+
+if _LOGIN_REQUIRED and not st.session_state.get("token"):
+    _login_page()
+    st.stop()
+
+# ============================================================
 # 侧边栏
 # ============================================================
-boot, err = _guard(api.get_bootstrap)
-if err:
-    st.error(err)
+# 演示模式：非 token 鉴权时身份由请求头决定，任何人都能自称总部。
+# 这种模式下"按店过滤员工列表"没有安全意义，但要保持行为与生产一致。
+_who, _werr = _guard(api.get_whoami)
+if _werr and _LOGIN_REQUIRED:
+    # token 失效（过期 / 换了 SECRET）→ 清掉本地 token 回登录页
+    st.session_state.pop("token", None)
+    _login_page(msg="登录已过期，请重新登录")
     st.stop()
+_DEMO_IDENTITY = bool(_who and not _who.get("trust_cf_access") and not _LOGIN_REQUIRED)
 
 _emps, _eerr = _guard(api.get_employees)
 if _eerr:
@@ -101,19 +205,81 @@ if _eerr:
     st.stop()
 _emp_map = {e["email"]: f'{e["name"]}（{e["role_label"]}）' for e in _emps["items"]}
 
+# 后端已按门店过滤（店长只拿到本店账号），但演示需要在多个身份间切换，
+# 所以演示模式下补一组固定账号。生产环境这段不生效，下拉里只有真实可见的人。
+if _DEMO_IDENTITY:
+    _emp_map.update({
+        "hq@local": "总部管理员（总部）",
+        "region@local": "区域经理（区域经理）",
+        "audit@local": "审计（审计）",
+        "s01@local": "S01 店长（店长）",
+        "s03@local": "S03 店长（店长）",
+    })
+
+# 跨页跳转统一走 pending 通道：直接写已实例化的 nav_page 会抛
+# StreamlitWidgetAlreadyInstantiatedError（踩过两次）。必须在侧边栏
+# 的导航控件创建之前落进 session_state，否则这一跳会丢。
+_nav_pend = (st.session_state.pop("thr_nav_pend", None)
+             or st.session_state.pop("agent_nav_pend", None))
+if _nav_pend:
+    st.session_state["nav_page"] = _nav_pend
+
 with st.sidebar:
     st.markdown("### 🛰️ 门店经营异常哨兵")
+    if _LOGIN_REQUIRED:
+        # 登录后身份由令牌决定，界面上不提供"切换身份" ——
+        # 想换人只能退出重新登录，这才是真实系统该有的样子。
+        _nm = (_who or {}).get("name") or st.session_state.get("email", "")
+        _rl = (_who or {}).get("role_label", "")
+        st.caption(f"已登录：{_nm}（{_rl}）")
+        if st.button("退出登录", key="do_logout"):
+            try:
+                api.logout()
+            except Exception:
+                pass
+            for k in ("token", "email", "login_name"):
+                st.session_state.pop(k, None)
+            st.cache_data.clear()
+            st.rerun()
+        if st.button("修改密码", key="do_pwd"):
+            st.session_state["show_pwd_form"] = True
+        if st.session_state.get("show_pwd_form"):
+            with st.form("pwd_form"):
+                _old = st.text_input("原密码", type="password")
+                _new = st.text_input("新密码（至少 8 位）", type="password")
+                _new2 = st.text_input("确认新密码", type="password")
+                if st.form_submit_button("提交"):
+                    if _new != _new2:
+                        st.error("两次输入的新密码不一致")
+                    else:
+                        try:
+                            _out = api.change_password(_old, _new)
+                            st.success(_out.get("msg") or "密码已更新")
+                            st.session_state.pop("show_pwd_form", None)
+                            st.session_state.pop("token", None)
+                            st.cache_data.clear()
+                            st.rerun()
+                        except api.APIError as exc:
+                            st.error(str(exc))
+    else:
+        # 演示用身份切换：真实部署时身份由反向代理/登录态决定，界面上没有这一项
+        _cur = st.session_state.get("email", "hq@local")
+        _opts = list(_emp_map)
+        _picked = st.selectbox(
+            "当前身份", _opts, index=_opts.index(_cur) if _cur in _opts else 0,
+            format_func=lambda e: _emp_map.get(e, e), key="identity_pick")
+        if _picked != _cur:
+            st.session_state["email"] = _picked
+            st.cache_data.clear()      # 不清缓存会看到上一个身份的数据
+            st.rerun()
 
-    # 演示用身份切换：真实部署时这个头由反向代理注入，界面上没有这一项
-    _cur = st.session_state.get("email", "hq@local")
-    _opts = list(_emp_map)
-    _picked = st.selectbox(
-        "当前身份", _opts, index=_opts.index(_cur) if _cur in _opts else 0,
-        format_func=lambda e: _emp_map.get(e, e), key="identity_pick")
-    if _picked != _cur:
-        st.session_state["email"] = _picked
-        st.cache_data.clear()      # 不清缓存会看到上一个身份的数据
-        st.rerun()
+    # 导航放侧栏：9 个页签平铺在顶部会把主内容往下推一行，窄屏还会折行；
+    # 左侧竖排是 B 端后台的常规位置，也给页面头留出了整行宽度。
+    st.divider()
+    page = st.radio("页面导航", options=list(NAV_LABELS), key="nav_page",
+                    format_func=lambda k: NAV_LABELS[k],
+                    label_visibility="collapsed")
+    st.divider()
 
     who, _werr = _guard(api.get_whoami)
     if _werr:
@@ -144,11 +310,11 @@ with st.sidebar:
     day = st.selectbox("经营日（T-1）", dates, index=0, key="day",
                        format_func=lambda s: cn_date(s))
     st.caption("默认最新经营日；切到更早日期即为历史复盘")
-    lookback = st.slider("基线窗口（天）", 3, 30,
+    lookback = st.slider("对比过去几天", 3, 30,
                          int(boot["thresholds"].get("lookback", 7) or 7), key="lookback")
 
     st.divider()
-    if st.button("🔄 刷新数据", key="btn_refresh", **STRETCH,
+    if st.button("🔄 刷新数据", key="btn_refresh", type="primary", **STRETCH,
                  help="清掉前端缓存重新拉取；后端改了库而页面没变时点这里"):
         st.cache_data.clear()
         st.rerun()
@@ -165,32 +331,33 @@ with st.sidebar:
         unsafe_allow_html=True)
     st.caption(f"后端：{api.API_BASE}")
 
-# ============================================================
-# 顶部标题 + 页签
-# ============================================================
-st.markdown("## 🛰️ 门店经营异常哨兵")
-st.caption(
-    f"数据截止至 **{cn_date(day)}**（T-1 闭店汇总）· {who['role_label']}视角 · **{store}** · "
-    f"动态基线：比率/天数型取过去 **{lookback}** 天的**中位数**（波动尺度 1.4826×MAD）；"
-    f"报警线 = 偏离中位数 **{boot['thresholds'].get('z_warn', 3.0):.1f}σ**，"
-    f"投诉件数用 **Poisson 上尾 < {boot['thresholds'].get('count_alpha', 0.01):.2%}**"
-)
-if _ok:
-    st.markdown('<div class="hdr-pill"><span class="dot"></span>数据已就绪 · 5 张核心表</div>',
-                unsafe_allow_html=True)
+    # 口径说明原来是一段 4 行的 caption 钉在每页顶部，每翻一页都要重读一遍。
+    # 收进侧栏：需要核对算法时点开，不需要时它不占正文。
+    with st.popover("📐 计算口径", use_container_width=True):
+        st.markdown(
+            f"- 动态基线：比率/天数型取过去 **{lookback}** 天的**中位数**，"
+            f"波动尺度 **1.4826×MAD**\n"
+            f"- 报警线：偏离中位数 **{boot['thresholds'].get('z_warn', 3.0):.1f}σ**\n"
+            f"- 计数型（投诉件数）：**Poisson 上尾 < {boot['thresholds'].get('count_alpha', 0.01):.2%}**\n"
+            f"- 数据截止：**{cn_date(day)}**（T-1 闭店汇总后才出数）")
 
-# 跨页跳转统一走 pending 通道：直接写已实例化的 nav_page 会抛
-# StreamlitWidgetAlreadyInstantiatedError（踩过两次）
-_nav_pend = (st.session_state.pop("thr_nav_pend", None)
-             or st.session_state.pop("agent_nav_pend", None))
-if _nav_pend:
-    st.session_state["nav_page"] = _nav_pend
+# ============================================================
+# 应用顶栏：品牌 + 全局上下文
+# ============================================================
+# 门店 / 经营日 / 视角 / 基线窗口都是全局筛选，放顶栏右侧做成 chips：
+# 读者任何时候都知道自己在看哪家店哪一天，页面正文就不用再重复一遍。
+st.markdown(
+    '<div class="app-top"><div class="app-brand">🛰️ 门店经营异常哨兵</div>'
+    '<div class="app-meta">'
+    f'<span class="app-chip">数据截止 <b>{cn_date(day)}</b></span>'
+    f'<span class="app-chip">门店 <b>{store}</b></span>'
+    f'<span class="app-chip">{who["role_label"]}视角</span>'
+    f'<span class="app-chip">对比 <b>{lookback}</b> 天</span>'
+    f'<span class="app-chip">{"🟢 数据已就绪" if _ok else "🔴 数据缺失"}</span>'
+    '</div></div>',
+    unsafe_allow_html=True)
 
-page = st.segmented_control("页面导航", options=list(NAV_LABELS), default="today",
-                            format_func=lambda k: NAV_LABELS[k], key="nav_page",
-                            label_visibility="collapsed")
-if not page:
-    page = "today"
+page = st.session_state.get("nav_page") or "today"
 
 _flash()
 
@@ -200,9 +367,11 @@ _flash()
 # ============================================================
 # 后端 /api/anomalies 返回的 metric_key 是中文名（"投诉件数"），
 # 早期后端返回的是英文键（"count"）。两边都认，否则图表会因为查不到列而静默空白。
-TREND_COL = {"arrival": "到店率", "cycle": "交付周期",
+TREND_COL = {"arrival": "到店率", "deal": "成交率", "cycle": "交付周期",
+             "rate": "投诉率", "duration": "投诉处理时长",
              "linger": "投诉滞留", "count": "投诉件数",
-             "到店率": "到店率", "交付周期": "交付周期",
+             "到店率": "到店率", "成交率": "成交率", "交付周期": "交付周期",
+             "投诉率": "投诉率", "投诉处理时长": "投诉处理时长",
              "投诉滞留": "投诉滞留", "投诉件数": "投诉件数"}
 
 
@@ -213,8 +382,12 @@ def _box(text: str, bg: str = "#F7F8FA", color: str = "var(--v3-ink)") -> None:
         unsafe_allow_html=True)
 
 
-def _baseline_chart(card: dict, metric: dict, unit: str) -> None:
-    """本期走势 + 基线水平。数据全部来自 /api/trend 与指标卡。"""
+def _baseline_chart(card: dict, metric: dict, unit: str, compact: bool = False) -> None:
+    """本期走势 + 基线水平。数据全部来自 /api/trend 与指标卡。
+
+    compact=True 用于「现象卡」：数字已经在左边竖排了，图注再写一遍基线
+    就是同一个信息第三次出现，所以省掉 caption、压低高度。
+    """
     col = TREND_COL.get(str(card.get("metric_key")))
     if not col:
         return
@@ -252,19 +425,25 @@ def _baseline_chart(card: dict, metric: dict, unit: str) -> None:
     # 表现为"当日"跑到最左边、折线出现断层。这里用真实时间顺序钉死。
     order = [r["日期"] for r in rows]
     x = alt.X("日期:N", sort=order, axis=alt.Axis(labelAngle=0, title=None))
+    # y 轴不写标题：两条线在 legend 里已经分清了，竖排的"本期, 基线"只会挡住点。
     base_line = alt.Chart(data).mark_line(
-        strokeDash=[5, 4], strokeWidth=2, color="#F2994A").encode(x=x, y="基线:Q")
+        strokeDash=[5, 4], strokeWidth=2, color="#F2994A").encode(
+        x=x, y=alt.Y("基线:Q", axis=alt.Axis(title=None)))
     cur_line = alt.Chart(data).mark_line(
         strokeWidth=2.6, color="#2E86DE",
-        point=alt.OverlayMarkDef(size=42, filled=True)).encode(x=x, y="本期:Q")
+        point=alt.OverlayMarkDef(size=42, filled=True)).encode(
+        x=x, y=alt.Y("本期:Q", axis=alt.Axis(title=None)))
     last = alt.Chart(alt.Data(values=rows[-1:])).mark_point(
-        size=110, filled=True, color="#C0392B").encode(x=x, y="本期:Q")
-    chart = (cur_line + base_line + last).properties(height=190).configure_view(
+        size=110, filled=True, color="#C0392B").encode(
+        x=x, y=alt.Y("本期:Q", axis=alt.Axis(title=None)))
+    chart = (cur_line + base_line + last).properties(
+        height=132 if compact else 190).configure_view(
         stroke=None).configure_axis(
         grid=True, gridColor="#EEF1F5", domain=False, tickColor="#E2E8F1",
         labelColor="#7A8494", labelFontSize=11)
     st.altair_chart(chart, use_container_width=True)
-    st.caption(f"—— 本期（含当日的近 {len(rows)} 期）　- - 基线 {fmt_baseline(base, unit)}")
+    if not compact:
+        st.caption(f"—— 本期（含当日的近 {len(rows)} 期）　- - 平时 {fmt_baseline(base, unit)}")
 
 
 def _write_guard(fn, *args, **kw):
@@ -298,66 +477,162 @@ def _flash(out: dict, level: str, text: str) -> None:
     st.rerun()
 
 
-def _candidate_table(rows: list[dict]) -> None:
-    data = [{"候选人": c.get("员工编号"), "岗位": c.get("岗位"),
-             "资质": c.get("资质等级"), "班次": c.get("班次"),
-             "司龄(月)": c.get("司龄_月"), "在手": c.get("在手任务"),
-             "建议分": c.get("得分"),
-             "理由": "；".join(c.get("匹配理由") or [])} for c in rows]
-    st.dataframe(
-        data, hide_index=True, **STRETCH,
-        # 前 7 列都是短值，固定成 small；把剩余宽度全给「理由」，
-        # 否则这段最关键的"凭什么派他"会被挤到看不见。
-        column_config={
-            "候选人": st.column_config.TextColumn("候选人", width="small"),
-            "岗位": st.column_config.TextColumn("岗位", width="small"),
-            "资质": st.column_config.TextColumn("资质", width="small"),
-            "班次": st.column_config.TextColumn("班次", width="small"),
-            "司龄(月)": st.column_config.NumberColumn("司龄(月)", width="small", format="%.0f"),
-            "在手": st.column_config.NumberColumn("在手", width="small"),
-            "建议分": st.column_config.NumberColumn("建议分", width="small"),
-            "理由": st.column_config.TextColumn("理由", width="large"),
-        })
+def _candidate_table(rows: list[dict], staff: list[dict] | None = None) -> None:
+    """候选人依据：4 列 HTML 表，理由占一半宽度。
 
-
-def _status_card(info: dict) -> None:
-    if not info:
+    原来是 8 列 dataframe，在详情里横向溢出去、理由被压成半句，
+    最关键的"凭什么派他"反而看不见。班次/编号收进姓名下面一行小字，
+    单行信息量不减，宽度减一半。
+    """
+    import html as _html
+    if not rows:
+        st.caption("当前没有可用的候选人")
         return
-    # 后端存的是 ISO 时间，带微秒（…15:12:19.561789），界面上截到分钟就够了
-    at = str(info.get("at") or "—")[:16]
-    mins = info.get("minutes")
-    waited = f"{mins} 分钟" if mins is not None else "—"
-    if isinstance(mins, (int, float)) and mins >= 60:
-        waited = f"{waited}（约 {mins / 60:.1f} 小时）"
+    # 候选人返回的是工号，姓名在员工档案里；没有这张映射就只能显示 S01-T05
+    name_by_id = {str(s.get("员工编号")): s.get("姓名")
+                  for s in (staff or []) if s.get("员工编号")}
+    trs = []
+    for c in sorted(rows, key=lambda x: -float(x.get("得分") or 0)):
+        sid = str(c.get("员工编号") or "")
+        name = str(c.get("姓名") or name_by_id.get(sid) or sid)
+        sub = " · ".join(x for x in (
+            str(c.get("岗位") or ""), str(c.get("资质等级") or ""),
+            (f'{c.get("班次")}' if c.get("班次") else ""),
+            (f'{c.get("司龄_月")} 月' if c.get("司龄_月") is not None else "")) if x)
+        why = "；".join(str(x) for x in (c.get("匹配理由") or []))
+        trs.append(
+            f'<tr><td><b>{_html.escape(name)}</b>'
+            f'<div class="dt-cap" style="margin-top:2px;white-space:normal;">'
+            f'{_html.escape(sub)}</div></td>'
+            f'<td class="num">{c.get("在手任务") if c.get("在手任务") is not None else "—"}</td>'
+            f'<td class="num"><b>{c.get("得分") if c.get("得分") is not None else "—"}</b></td>'
+            f'<td style="white-space:normal;line-height:1.6;color:#5B6472;">'
+            f'{_html.escape(why) or "—"}</td></tr>')
     st.markdown(
-        f'<div style="background:#E7F6EC;border:1px solid #B7E1C4;border-radius:8px;'
-        f'padding:12px 14px;font-size:13px;line-height:1.9;">'
-        f'<div style="color:#1F7A3D;font-weight:600;">当前状态：已指派</div>'
-        f'<div>处理组：<b>{info.get("team_text") or info.get("assignee") or "—"}</b></div>'
-        f'<div>指派时间：{at}</div>'
-        f'<div>已等待：{waited}</div>'
-        f'</div>', unsafe_allow_html=True)
-    if info.get("timeout"):
-        st.markdown(
-            '<div style="background:#FFF8E1;border:1px solid #F5E0A3;border-radius:8px;'
-            'padding:10px 12px;font-size:13px;color:#8A6D1F;margin-top:8px;">'
-            '⏰ 已超过 30 分钟仍未确认完成，建议店长过问一下。</div>',
-            unsafe_allow_html=True)
+        '<table class="dt-tbl" style="table-layout:fixed;">'
+        '<colgroup><col style="width:27%"><col style="width:9%">'
+        '<col style="width:10%"><col style="width:54%"></colgroup>'
+        '<thead><tr><th>候选人</th><th>在手</th><th>建议分</th><th>推荐理由</th></tr></thead>'
+        f'<tbody>{"".join(trs)}</tbody></table>',
+        unsafe_allow_html=True)
 
 
+def _wait_text(mins) -> str:
+    """把分钟数说成人话：没人能一眼把 8907 分钟换算成"6 天 4 小时"。"""
+    try:
+        m = int(mins)
+    except (TypeError, ValueError):
+        return "—"
+    if m < 1:
+        return "不到 1 分钟"
+    if m < 60:
+        return f"{m} 分钟"
+    if m < 1440:
+        h, mm = divmod(m, 60)
+        return f"{h} 小时{f' {mm} 分' if mm else ''}"
+    d, rem = divmod(m, 1440)
+    h = rem // 60
+    return f"{d} 天{f' {h} 小时' if h else ''}"
+
+
+def _status_strip(card: dict, detail: dict, status: str) -> None:
+    """详情页第一块：现在归谁、等了多久、有没有超时。
+
+    原来这三件事分三处讲（卡片头小标签 / 右栏绿色状态卡 / 黄色超时提示），
+    等待时长还写成"已等待 8907 分钟（约 148.7 小时）"，要读者自己换算。
+    合成一条后：状态徽标 + 大号等待时长 + 时限判定，位置固定在详情顶部。
+    """
+    import html as _html
+    wait = detail.get("wait") or {}
+    info = detail.get("assign_info") or {}
+    mins = wait.get("minutes")
+    limit = int(wait.get("limit") or 30)
+    frozen = bool(wait.get("frozen"))
+    overdue = bool(wait.get("overdue"))
+    assigned = status.startswith("已指派")
+
+    tone = ("over" if overdue else "done" if frozen
+            else "doing" if assigned else "warn")
+    b_fg, b_bg, b_bd = {
+        "待处理": ("#8A6D1F", "#FFF8E1", "#F0DDB0"),
+        "已指派": ("#1F5FA8", "#EAF3FD", "#BFD8F2"),
+        "已完成": ("#1F7A3D", "#E7F6EC", "#B7E1C4"),
+        "已忽略": ("#5B6472", "#F4F5F7", "#DDE1E6"),
+    }.get(status, ("#5B6472", "#F4F5F7", "#DDE1E6"))
+
+    label = "处置耗时" if frozen else ("已等待" if assigned else "已报出")
+    if overdue:
+        # 超时不到一天才把差额写出来；已经拖了几天的，再复述一遍"6 天 4 小时"
+        # 只是把同一个数字念两遍，反而看不出重点。
+        left = (mins or 0) - limit
+        chip_txt = "已超时" + (f" {_wait_text(left)}" if left < 1440 else "")
+        chip = f'<span class="dt-stat-chip over">{chip_txt}</span>'
+    elif frozen:
+        chip = '<span class="dt-stat-chip mute">已收口</span>'
+    elif assigned:
+        chip = '<span class="dt-stat-chip ok">时限内</span>'
+    else:
+        chip = '<span class="dt-stat-chip idle">未指派</span>'
+
+    sub: list[str] = []
+    if info.get("team_text"):
+        sub.append(f'<b>{_html.escape(str(info["team_text"]))}</b>')
+    elif assigned:
+        who = card.get("assignee_name") or card.get("assignee") or "—"
+        sub.append(f'<b>{_html.escape(str(who))}</b>')
+    if wait.get("from"):
+        # 只保留到「月-日 时:分」：年份和秒对判断时效没有意义，反而把这一行挤到换行
+        sub.append(f'<em>起算 {str(wait["from"])[5:]} · {wait.get("basis") or ""}</em>')
+    if frozen and wait.get("closed_at"):
+        sub.append(f'<em>收口 {str(wait["closed_at"])[5:]}</em>')
+
+    # 没指派的单子谈"自首次指派起算"没有意义，改成"派出去之后多久该收口"
+    limit_txt = (f"处置时限 {limit} 分钟 · 自首次指派起算"
+                 if assigned or frozen else f"指派后 {limit} 分钟内应确认完成")
+
+    wait_cls = " over" if overdue else ""
+    st.markdown(
+        f'<div class="dt-stat {tone}"><div class="dt-stat-main">'
+        f'<span class="dt-stat-badge" style="color:{b_fg};background:{b_bg};'
+        f'border-color:{b_bd};">{_html.escape(status)}</span>'
+        f'<span class="dt-stat-label">{label}</span>'
+        f'<span class="dt-stat-wait{wait_cls}">{_wait_text(mins)}</span>'
+        f'{chip}'
+        f'<span class="dt-stat-limit">{limit_txt}</span>'
+        f'</div>'
+        + (f'<div class="dt-stat-sub">{" · ".join(sub)}</div>' if sub else "")
+        + '</div>',
+        unsafe_allow_html=True)
+
+
+def _dismiss_dialog() -> None:
+    """点遮罩或右上角 × 关掉浮层时清掉打开标记。
+
+    不清的话下一次 rerun 会照着旧标记把弹窗又弹出来 —— 用户会觉得关不掉。
+    """
+    a = st.session_state.pop("dialog_anchor", None)
+    if not a:
+        return
+    for k in ("pm", "bk", "ig"):
+        st.session_state.pop(f"{k}_open_{a}", None)
+
+
+@st.dialog("确认完成 · 结构化复盘", on_dismiss=_dismiss_dialog)
 def _post_mortem_form(card: dict, detail: dict, status: str, anchor: str) -> None:
-    """完成前的强制复盘表单（模块二）。
+    """完成前的强制复盘（模态浮层，模块二）。
 
+    原来整行铺在详情最底部：点完「确认完成」还得往下滚一屏才见到输入框，
+    滚回来又得重新找刚才那条。改成模态后按钮和表单在同一视线内，背景不可误触。
     耗时不由用户填：后端按「首次指派 → 提交」自动算。
-    手填分钟数在复盘里没有可信度，还会逼着人凑整。
     """
     info = detail.get("assign_info") or {}
     est = info.get("minutes")          # 字段名是 minutes，不是 waited_minutes
-    st.markdown("**结构化复盘（必填 · 提交后直接归档为「已完成」，并立即沉淀到经验库）**")
-    if est:
-        st.caption(f"系统记录已等待约 {int(est)} 分钟。耗时会按「首次指派 → 现在」自动重算，不用你填。")
+    st.caption(
+        f"{card.get('type') or '异常'} · {anchor} · {status}"
+        + (f"　·　已等待约 {int(est)} 分钟，耗时会按「首次指派 → 提交」自动重算，不用你填"
+           if est else ""))
 
-    with st.form(key=f"pmform_{anchor}", clear_on_submit=False, border=True):
+    with st.form(key=f"pmform_{anchor}", clear_on_submit=False, border=False):
         phenomenon = st.text_area(
             "① 现象：具体表现（谁、什么时间、多少）", height=88,
             placeholder="例：10:00–12:00 到店 3 人 / 预约 9 人，2 名验配师临时调休")
@@ -381,7 +656,7 @@ def _post_mortem_form(card: dict, detail: dict, status: str, anchor: str) -> Non
         st.caption("三栏各至少 4 个字——空着的复盘等于没沉淀，提交时会被拦下。")
 
         if cancelled:
-            st.session_state.pop(f"pm_open_{anchor}", None)
+            _dismiss_dialog()
             st.rerun()
 
         if submitted:
@@ -397,7 +672,7 @@ def _post_mortem_form(card: dict, detail: dict, status: str, anchor: str) -> Non
             if e:
                 st.error(e)
             else:
-                st.session_state.pop(f"pm_open_{anchor}", None)
+                _dismiss_dialog()
                 mins = out.get("duration_minutes")
                 vec = out.get("vector") or {}
                 vec_msg = " · 经验已入库" if vec.get("ok") else " · 经验库写入待重试"
@@ -409,18 +684,22 @@ def _post_mortem_form(card: dict, detail: dict, status: str, anchor: str) -> Non
 
 
 def _show_post_mortem(anchor: str) -> None:
-    """已完成/已忽略时展示已填的复盘，让"经验"能被后来的人看到。"""
+    """已完成/已忽略时展示已填的复盘，让"经验"能被后来的人看到。
+
+    不再自带 expander：它现在挂在右侧处置栏的浮层里，
+    浮层内再套一层折叠，点开路径就变成「展开卡片 → 点浮层 → 再点折叠」。
+    """
     pm, e = _guard(api.get_post_mortem, anchor)
     if e or not (pm or {}).get("exists"):
+        st.caption("本次没有留下复盘记录。")
         return
     it = pm["item"]
-    with st.expander("📚 本次复盘（已进入经验库）", expanded=False):
-        st.markdown(f"**现象**　{it.get('phenomenon')}")
-        st.markdown(f"**根因**　{it.get('root_cause')}")
-        st.markdown(f"**措施**　{it.get('fix_action')}")
-        st.caption(f"耗时 {it.get('duration_minutes') or '—'} 分钟 · "
-                   f"{it.get('filled_by') or '—'} · {it.get('updated_at') or ''}"
-                   + ("　·　已向量化" if it.get("vectorized") else "　·　待向量化"))
+    st.markdown(f"**现象**　{it.get('phenomenon')}")
+    st.markdown(f"**根因**　{it.get('root_cause')}")
+    st.markdown(f"**措施**　{it.get('fix_action')}")
+    st.caption(f"耗时 {it.get('duration_minutes') or '—'} 分钟 · "
+               f"{it.get('filled_by') or '—'} · {it.get('updated_at') or ''}"
+               + ("　·　已向量化" if it.get("vectorized") else "　·　待向量化"))
 
 
 def _make_ig_change(anchor: str):
@@ -432,147 +711,756 @@ def _make_ig_change(anchor: str):
     return _cb
 
 
-def _detail_body(card: dict, detail: dict, unit: str) -> None:
-    card = detail.get("card") or card
-    att = detail.get("attribution") or {}
-    agg = detail.get("assignees") or {}
-    metric = detail.get("metric") or {}
-    anchor = str(card["id"])
-    status = str(card.get("status") or "待处理")
-    # Agent 工作台带来的依据草稿只对上一条异常生效，且可改可清空
-    _draft = st.session_state.get("agent_draft") or {}
-    if str(_draft.get("anomaly_id") or "") != anchor:
-        _draft = {}
+# ---------------------------------------------------------------- 详情页三层
+# 现象（客观数字）→ 排查（代码结论）→ 结论与行动。三者分开渲染，
+# 是因为它们的信息性质不同：现象可核对、排查可复现、结论可质疑。
 
-    # ① 触发依据
-    st.markdown("**触发依据**")
-    _box("· " + str(card.get("reason") or "—"))
+_UNIT_FMT = {
+    "pct": lambda v: f"{v:.1%}",
+    "day": lambda v: f"{v:.1f} 天",
+    "count": lambda v: f"{v:.0f} 件",
+    "rate": lambda v: f"{v:.1f} 件/百单",
+}
 
-    # ② 基线对比
-    st.markdown("**基线对比**")
-    _baseline_chart(card, metric, unit)
+# 排查表里指标后面的小字：把「输入/过程/结果」换成人话
+_LV = {"输入": "上游", "过程": "过程", "结果": "产出"}
 
-    # ③ 归因
-    st.markdown("**归因**")
-    _box(f'<b>{att.get("归因") or "—"}</b><br/>'
-         f'<span style="color:var(--v3-sub);">置信度 '
-         f'{float(att.get("置信度") or 0):.0%} · {att.get("引擎") or "规则兜底"}</span>')
 
-    # ④ AI 建议
-    adv = att.get("建议") or []
-    if adv:
-        st.markdown("**AI 建议**")
-        items = "".join(f"<div>{i}. {a}</div>" for i, a in enumerate(adv, 1))
-        _box(items, bg="#FAF5FF", color="#4A3A6B")
+def _fmt_metric(v, unit: str) -> str:
+    if v is None:
+        return "—"
+    try:
+        return _UNIT_FMT.get(unit, lambda x: f"{float(x):g}")(float(v))
+    except (TypeError, ValueError):
+        return str(v)
 
-    # ⑤ 技术细节（证据 / 特征切片）
-    with st.expander("🔍 技术细节（证据 · 交叉排查 · 特征切片）", expanded=False):
-        for e in att.get("证据") or []:
-            st.markdown(f"- {e}")
-        feat = att.get("特征切片")
-        if feat:
-            st.json(feat, expanded=False)
-        if att.get("备注"):
-            st.caption(str(att["备注"]))
 
-    # ⑥ 建议处理人：候选人横向表格常驻
-    # 这张表是"凭什么派给他"的全部依据（岗位/资质/司龄/在手/得分/理由），
-    # 藏在折叠里等于没给 —— 拍板的人不会为了看理由多点一次。
-    st.markdown("**建议处理人**")
-    if agg.get("候选人"):
-        st.caption("系统只排序推荐，指派动作须由人确认")
-        if agg.get("说明"):
-            _box(str(agg.get("说明")))
-        _candidate_table(agg["候选人"])
-        if agg.get("已排除"):
-            parts = []
-            for x in agg["已排除"][:6]:
-                if isinstance(x, dict):
-                    parts.append(f'{x.get("员工编号", "?")}（{x.get("原因", "")}）')
-                else:
-                    parts.append(str(x))
-            st.caption("已排除：" + "、".join(parts))
+def _sec(title: str, note: str = "") -> None:
+    """统一小节头：左边标题、右边灰字说明，底下一条细线。
+
+    之前每节都是一个 markdown 加粗，视觉权重和正文差不了多少，
+    读下来像一段连续文字；换成统一小节头，层级立刻出来。
+    """
+    st.markdown(f'<div class="dt-sec2">{title}<em>{note}</em></div>',
+                unsafe_allow_html=True)
+
+
+def _verdict_strip(att: dict, srows: list[dict], scan: dict, n_adv: int,
+                   sev: str) -> None:
+    """结论条：先用一句大白话讲清「到底出了什么事」，技术标签退到第二行。
+
+    参考 Sentry / Datadog 的告警详情 —— 顶部永远是「是什么 + 关键证据 chips」，
+    细节往下放。店长打开卡片的第一眼应该是"到底出了什么事、要不要管"，
+    而不是"人员结构突变（新人作业效率低）"这种只有分析师看得懂的短语。
+
+    所以这一块分三层：
+      ① 大白话（主）—— 店长读完就知道该去管哪件事；
+      ② 系统判定 + 把握度（次）—— 给复盘、追责、对账留原句，灰字不抢注意力；
+      ③ 怎么判出来的 —— 一句话说清排除法走到哪一步。
+    """
+    import html as _html
+    cause = str(att.get("归因") or "")
+    plain = str(att.get("白话") or "").strip() or plain_cause(cause)
+    conf = float(att.get("置信度") or 0)
+    engine = str(att.get("引擎") or "")
+    hit = [r for r in srows if str(r.get("判定")) == "恶化"
+           and str(r.get("强度")) in ("显著", "注意")]
+
+    meta: list[str] = []
+    if engine:
+        meta.append("AI 研判" if engine == "llm" else "规则研判")
+    if conf:
+        meta.append(f"把握 {conf:.0%}")
+    if srows:
+        meta.append(f"查 {len(srows)} 项，{len(hit)} 项不对")
+    if n_adv:
+        meta.append(f"{n_adv} 条建议动作")
+
+    tech = f"系统判定　{_html.escape(cause)}" if cause else "系统判定　—"
+    if meta:
+        tech += "　·　" + "　·　".join(_html.escape(m) for m in meta)
+
+    note, _excl = _verdict_note(att)
+    note_html = (f'<div class="dt-v-note"><b>怎么判的</b>　{_html.escape(note)}</div>'
+                 if note else "")
+    st.markdown(
+        f'<div class="dt-verdict {SEV_CLS.get(sev, "low")}">'
+        f'<div class="dt-v-plain"><span class="dt-v-label">归因</span>'
+        f'{_html.escape(plain)}</div>'
+        f'<div class="dt-v-tech">{tech}</div>'
+        f'{note_html}</div>',
+        unsafe_allow_html=True)
+
+
+def _trend_bar(t: dict) -> None:
+    """趋势条：解释「为什么当日只有 -0.9σ 也要报」。
+
+    没有这一行，读者看到 81% vs 87.5%（-0.9σ）会以为系统乱报；
+    真正的证据是「10 天里 6 天走低、累计 -19%、比下跌前低 1.8σ」。
+    """
+    tot = int(t.get("有效天数") or 0)
+    bad = int(t.get("恶化天数") or 0)
+    cum = float(t.get("累计变化") or 0) * 100
+    # 交付周期是"天"，写成 11.7 天；比率指标才用百分比
+    pct = str(t.get("单位") or "") == "pct"
+    fmt = (lambda v: f"{v:.1%}") if pct else (lambda v: f"{v:.1f} 天")
+    rising = str(t.get("方向") or "") == "down"     # down = 上涨为坏
+    word = "走高" if rising else "走低"
+    title = "持续变慢" if rising else "缓慢下滑"
+    parts = [f"近 <b>{tot}</b> 个经营日有 <b>{bad}</b> 天{word}，累计 <b>{cum:+.1f}%</b>"]
+    if t.get("起点值") is not None and t.get("终点值") is not None:
+        parts.append(f"（{fmt(float(t['起点值']))} → {fmt(float(t['终点值']))}）")
+    prior, zp = t.get("前期中位数"), t.get("距前期σ")
+    if prior is not None and zp is not None:
+        # 不写「高 1.5σ」—— σ 对店长是黑话。说"超出正常波动 1.5 倍"，
+        # 意思一样，但店长能自己判断这算大还是小。
+        parts.append(f"；比变化前的平时水平（{fmt(float(prior))}）还"
+                     f"{'高' if rising else '低'}，超出正常波动 <b>{abs(float(zp)):.1f} 倍</b>")
+    short = t.get("短期") or {}
+    if short.get("累计变化") is not None:
+        parts.append(f"；近 5 日 {int(short.get('恶化天数') or 0)} 天{word} "
+                     f"{float(short['累计变化']) * 100:+.1f}%")
+    st.markdown(
+        '<div style="margin-top:8px;padding:9px 12px;background:#FFF8E1;'
+        'border:1px solid #F5E0A3;border-radius:8px;font-size:12.5px;'
+        'color:#8A6D1F;line-height:1.8;">'
+        f"<b>{title}</b>　" + "".join(parts) +
+        "　—— 单日变化都没越报警线，所以按趋势判定，不按单日报</div>",
+        unsafe_allow_html=True)
+
+
+def _phenomenon(card: dict, metric: dict, unit: str,
+                trend: dict | None = None) -> None:
+    """① 现象：左边三个数字竖排，右边走势图，一张卡说完。
+
+    原来的三栏大数字 + 图 + 图注把「当日/基线/偏离」讲了三遍，
+    而卡片头已经写了本期与基线。合并后同一个数只出现两次：头部结论、这里证据。
+    """
+    val, base = metric.get("value"), metric.get("baseline")
+    try:
+        zf = float(metric.get("z"))
+    except (TypeError, ValueError):
+        zf = None
+    z_cls, z_txt = "", "没有可比数据"
+    if zf is not None and zf == zf:
+        # 店长不认识 σ。同一个信息换成「是平时波动的几倍」，他就能自己判断要不要管：
+        # 1 倍以内属于正常起伏，2 倍以上才值得问一句。
+        z_txt = f"{abs(zf):.1f} 倍波动"
+        z_cls = "neg" if abs(zf) >= 2 else ""
+    kv = (
+        f'<div class="dt-kvbox">'
+        f'<div><span>当天</span><b class="big">{_fmt_metric(val, unit)}</b></div>'
+        f'<div><span>平时水平</span><b>{_fmt_metric(base, unit)}</b></div>'
+        f'<div><span>偏离幅度</span><b class="{z_cls}">{z_txt}</b></div>'
+        f'</div>')
+    with st.container(border=True):
+        c1, c2 = st.columns([1, 3.2], gap="medium")
+        with c1:
+            st.markdown(kv, unsafe_allow_html=True)
+        with c2:
+            _baseline_chart(card, metric, unit, compact=True)
+        if trend:
+            _trend_bar(trend)
+
+
+def _feature_rows(att: dict) -> list[dict]:
+    """把特征切片里的标量摊平成「项目 / 值」两列。
+
+    只用于没有交叉验证的异常类型（到店/交付/滞留）——
+    它们没有四支线排查，但特征切片里仍有归因依据，藏进 JSON 等于没给。
+    """
+    feat = (att.get("特征切片") or {}).get("特征") or {}
+    out: list[dict] = []
+    for k, v in feat.items():
+        if str(k).startswith("_"):
+            continue
+        if isinstance(v, dict):
+            txt = "、".join(f"{kk} {vv}" for kk, vv in list(v.items())[:6])
+        elif isinstance(v, list):
+            txt = "、".join(str(x) for x in v[:6])
+        elif isinstance(v, bool):
+            txt = "是" if v else "否"
+        elif v is None:
+            continue
+        else:
+            txt = str(v)
+        out.append({"项目": str(k), "值": txt})
+        if len(out) >= 10:
+            break
+    return out
+
+
+_BRANCH_UNIT = {"交付周期": "天", "改约率": "%", "等待时长": "分", "人员结构": "%"}
+
+
+def _fmt_branch(v, branch: str) -> str:
+    """支线数值带单位：四条支线单位不同，表头无法统一，只能逐格格式化。"""
+    if v is None:
+        return "缺数据"
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return str(v)
+    u = _BRANCH_UNIT.get(str(branch), "")
+    if u == "%":
+        return f"{f:.0f}%"
+    return f"{f:g}{u}" if u else f"{f:g}"
+
+
+_SCAN_UNIT_LABEL = {"pct": "%", "day": "天", "count": "", "rate": "件/百单",
+                    "min": "分", "month": "月"}
+
+
+def _fmt_scan_val(v, unit: str) -> str:
+    """全景扫描的数值格式化：15 列单位各不相同，只能按 unit 逐格处理。"""
+    if v is None:
+        return "—"
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return str(v)
+    if unit == "pct":
+        return f"{f:.1%}"
+    if unit == "day":
+        return f"{f:.1f} 天"
+    if unit == "rate":
+        return f"{f:.1f}"
+    if unit == "min":
+        return f"{f:.1f} 分"
+    if unit == "month":
+        return f"{f:.1f} 月"
+    return f"{f:.0f}"
+
+
+def _fmt_sigma(z) -> str:
+    if z is None:
+        return "—"
+    try:
+        f = float(z)
+    except (TypeError, ValueError):
+        return str(z)
+    # 超过 10σ 再给小数没有信息量，反而像在装精确
+    return f"{f:+.0f}σ" if abs(f) >= 10 else f"{f:+.1f}σ"
+
+
+def _drill_panel(f: dict) -> None:
+    """下钻明细：只展示被「报警指标自身 + 扫描恶化列」触发的部分。
+
+    为什么单独一块：全景扫描给的是「哪一列动了」，下钻给的是「动在哪」。
+    比如投诉激增，扫描只说投诉率 +5.7σ；下钻会说「当日 7 件里 4 件是效果不满意，
+    比常态高 32pp」—— 后者才是能直接定动作的信息。
+    """
+    drill = f.get("_下钻") or {}
+    sig = drill.get("触发信号") or []
+    unsup = drill.get("无法下钻") or {}
+    if not sig and not unsup:
+        return
+
+    src = drill.get("来源") or {}
+    with st.container(border=True):
+        st.markdown(
+            f'<div class="dt-sec2" style="margin-top:0;">下钻明细<em>触发信号：'
+            f'{"、".join(str(s) for s in sig) or "无"}</em></div>',
+            unsafe_allow_html=True)
+        own = src.get("报警指标自身")
+        found = src.get("扫描发现") or []
+        if own or found:
+            st.caption(f"展开报警指标自身：{own or '—'}　｜　"
+                       f"扫描额外发现：{'、'.join(str(x) for x in found) or '无'}")
+
+        comp = drill.get("投诉明细")
+        if comp:
+            if not comp.get("可用", True):
+                st.caption(f"投诉：{comp.get('说明')}")
+            else:
+                st.markdown(f"**投诉 · {comp.get('形态')}**")
+                today = comp.get("当日类型分布") or {}
+                base = comp.get("近30天类型分布") or {}
+                legacy = comp.get("类型分布") or {}
+                if today:
+                    st.markdown(f"- **当日 {comp.get('当日投诉单数')} 件**："
+                                + "、".join(f"{k} {v} 件" for k, v in today.items()))
+                if base:
+                    st.markdown(f"- 近 30 天 {comp.get('近30天投诉单数')} 件："
+                                + "、".join(f"{k} {v} 件" for k, v in base.items()))
+                if legacy:
+                    st.markdown("- 类型分布：" + "、".join(f"{k} {v} 件" for k, v in legacy.items()))
+                shift = comp.get("结构偏移_百分点") or {}
+                if shift:
+                    st.markdown("- **结构偏移**（当日占比 − 30 天占比）："
+                                + "、".join(f"{k} {float(v):+.0f}pp" for k, v in shift.items()))
+                if comp.get("滞留单数") is not None:
+                    st.markdown(f"- 滞留 {comp.get('滞留单数')} 单，平均 "
+                                f"{comp.get('平均滞留天')} 天；关联延迟交付覆盖率 "
+                                f"{comp.get('关联交付覆盖率')}")
+                items = comp.get("逐单") or []
+                if items:
+                    st.dataframe(
+                        [{"单号": x.get("单号"), "类型": x.get("类型"),
+                          "滞留天数": x.get("滞留天数"),
+                          "关联延迟交付": ("是" if x.get("关联延迟交付") is True
+                                          else "否" if x.get("关联延迟交付") is False else "—")}
+                         for x in items],
+                        hide_index=True, **STRETCH)
+
+        dlv = drill.get("交付明细")
+        if dlv:
+            if not dlv.get("可用", True):
+                st.caption(f"交付：{dlv.get('说明')}")
+            else:
+                st.markdown(f"**交付 · 当日 {dlv.get('当日交付单数')} 单**"
+                            + (f"，平均 {dlv.get('平均周期天')} 天" if dlv.get("平均周期天") else ""))
+                bands = dlv.get("周期分档") or {}
+                if bands:
+                    st.markdown("- 周期分档：" + "、".join(f"{k} {v} 单" for k, v in bands.items()))
+                prods = dlv.get("按产品类型") or []
+                if prods:
+                    st.dataframe(
+                        [{"产品类型": p.get("产品类型"), "单数": p.get("单数"),
+                          "平均周期": (f"{p.get('平均周期天')} 天" if p.get("平均周期天") else "—"),
+                          "延迟单数": p.get("延迟单数")} for p in prods],
+                        hide_index=True, **STRETCH)
+
+        stf = drill.get("人员明细")
+        if stf:
+            if not stf.get("可用", True):
+                st.caption(f"人员：{stf.get('说明')}")
+            else:
+                st.markdown(f"**人员 · 在岗 {stf.get('在岗人数')} 人**")
+                posts = stf.get("按岗位") or []
+                if posts:
+                    st.dataframe(
+                        [{"岗位": p.get("岗位"), "人数": p.get("人数"),
+                          "平均司龄": (f"{p.get('平均司龄月')} 月" if p.get("平均司龄月") else "—"),
+                          "新人(<3月)": p.get("新人(司龄<3月)")} for p in posts],
+                        hide_index=True, **STRETCH)
+                certs = stf.get("资质分布") or {}
+                if certs:
+                    st.markdown("- 资质分布：" + "、".join(f"{k} {v} 人" for k, v in certs.items()))
+
+        if unsup:
+            st.markdown("**无法下钻**（数据里没有对应字段，不是没有问题）")
+            for k, v in unsup.items():
+                st.caption(f"· {k}：{v}")
+
+
+def _toggle_scan(key: str) -> None:
+    st.session_state[key] = not st.session_state.get(key, False)
+
+
+def _scan_table(srows: list[dict], scan: dict, anchor: str) -> None:
+    """② 主表：全景扫描，默认只列「动过的」列。
+
+    每次报警仍然把该店全部指标算一遍（这是跨域因果的前提），
+    但默认只展示恶化/改善的行 —— 15 行里 9 行「持平」除了把真正的问题
+    挤出屏幕，没有任何信息量。持平部分收成一行，想看全表再展开。
+
+    用 HTML 表而不是 st.dataframe：数据表控件每列自带排序头、行高固定、
+    颜色只能整列染，做不出「指标 + 层级角标 + 彩色结论」这种紧凑排版。
+    """
+    import html as _html
+    if not srows:
+        st.caption("本次没有可对比的历史水平，没法逐项对照。")
+        return
+
+    moved = [r for r in srows if str(r.get("强度")) not in ("持平", "无可比")]
+    still = [r for r in srows if str(r.get("强度")) in ("持平", "无可比")]
+
+    def _row(r: dict) -> str:
+        unit = str(r.get("单位") or "")
+        lv, vd = str(r.get("强度") or ""), str(r.get("判定") or "")
+        pair = _fmt_scan_val(r.get("当日"), unit)
+        if r.get("基线") is not None:
+            pair += (' <span style="color:#C4CAD4;">→</span> '
+                     + _fmt_scan_val(r.get("基线"), unit))
+        z = r.get("偏离σ")
+        if z is not None:
+            # 表格里也不写 σ，写成「是平时波动的几倍」—— 与左侧现象卡口径一致
+            dev = f"{abs(float(z)):.1f} 倍"
+        elif r.get("变化率") is not None:
+            dev = f"{float(r['变化率']):+.0f}%"
+        else:
+            dev = "—"
+        if vd == "恶化":
+            # 强度词原样（显著/注意/轻微）对店长没信息量，换成"差多少"的说法
+            txt = {"显著": "明显变差", "注意": "有点变差",
+                   "轻微": "略微变差"}.get(lv, f"变差（{lv}）")
+            cls = "bad"
+        elif vd == "改善":
+            txt = {"显著": "明显变好", "注意": "有点变好",
+                   "轻微": "略微变好"}.get(lv, "变好")
+            cls = "good"
+        elif lv == "无可比":
+            cls, txt = "flat", "没有可比数据"
+        else:
+            cls, txt = "flat", "跟平时一样"
+        return (
+            f'<tr><td>{_html.escape(str(r.get("指标") or "—"))}'
+            # 层级也用店里的说法：输入=上游（客户/资源/排班），结果=产出
+            f'<i class="lv">{_html.escape(_LV.get(str(r.get("层级") or ""), str(r.get("层级") or "")))}</i></td>'
+            f'<td class="num">{pair}</td><td class="num">{dev}</td>'
+            f'<td class="{cls}"><span class="dt-dot {cls}"></span>{txt}</td></tr>')
+
+    key = f"scan_all_{anchor}"
+    all_on = bool(st.session_state.get(key))
+    body = "".join(_row(r) for r in (srows if all_on else moved))
+    if not body:
+        body = ('<tr><td colspan="4" class="flat" style="padding:14px 8px;">'
+                '本次扫描的全部指标都在正常波动内</td></tr>')
+    st.markdown(
+        '<table class="dt-tbl">'
+        '<colgroup><col style="width:29%"><col style="width:31%">'
+        '<col style="width:15%"><col style="width:25%"></colgroup>'
+        '<thead><tr>'
+        '<th title="输入=客户/资源/排班（只能是因）｜过程=履约（可因可果）｜结果=产出">指标</th>'
+        '<th title="当天数值 → 该店过去 7 天的平时水平（中位数，不含当天）">当天 → 平时水平</th>'
+        '<th title="是平时波动幅度的几倍；件数类指标改用变化率">偏离幅度</th>'
+        '<th>结论</th></tr></thead>'
+        f'<tbody>{body}</tbody></table>',
+        unsafe_allow_html=True)
+    if scan.get("汇总"):
+        st.markdown(f'<div class="dt-cap">{_html.escape(plain_term(str(scan["汇总"])))}</div>',
+                    unsafe_allow_html=True)
+
+    if still:
+        st.button(
+            (f"收起，只看动过的 {len(moved)} 列" if all_on
+             else f"展开全部 {len(srows)} 列（另有 {len(still)} 列持平）"),
+            key=f"btn_{key}", type="tertiary",
+            on_click=_toggle_scan, args=(key,))
+
+
+def _biz_panel(cross: dict) -> None:
+    """业务研判（四支线）：把数字翻译成业务语言。
+
+    从「默认展开的第二张表」降级为「点开才看的解读」——
+    它和全景扫描是包含关系，同时铺开等于把同一件事说两遍。
+    """
+    checks = cross.get("逐条结论") or []
+    if not checks:
+        return
+    with st.container(border=True):
+        data2 = []
+        for r in checks:
+            worse = r.get("同步恶化")
+            mark = "—" if worse is None else ("恶化" if worse else "正常")
+            data2.append({
+                "支线": r.get("支线"),
+                "当日": _fmt_branch(r.get("当日"), r.get("支线")),
+                "基线": "—" if r.get("基线") is None else _fmt_branch(r.get("基线"), r.get("支线")),
+                "判定": mark,
+                "说明": r.get("结论"),
+            })
+        st.dataframe(
+            data2, hide_index=True, **STRETCH,
+            column_config={
+                "支线": st.column_config.TextColumn("支线", width="small"),
+                "当日": st.column_config.TextColumn("当日", width="small"),
+                "基线": st.column_config.TextColumn("平时水平", width="small"),
+                "判定": st.column_config.TextColumn("判定", width="small"),
+                "说明": st.column_config.TextColumn("说明", width="large"),
+            })
+        if cross.get("汇总"):
+            st.caption(str(cross["汇总"]))
+
+
+def _evidence_panel(att: dict) -> None:
+    """判定证据：已排除项 + 支撑证据（证据里的技术词统一换成人话）。"""
+    import html as _html
+    _note, excl = _verdict_note(att)
+    ev = att.get("证据") or []
+    with st.container(border=True):
+        if excl:
+            st.markdown("**已经排掉的可能**　" + "；".join(str(x) for x in excl[:6]))
+        if ev:
+            st.markdown("**支撑证据**（数字都在这里）")
+            for e in ev:
+                st.markdown(f"- {_html.escape(plain_term(str(e)))}")
+            # 模型偶尔还会顺手写「偏离σ 2.4」。留着这句注解，
+            # 店长看到 σ 也知道它只是"波动倍数"，不用去问人。
+            st.caption("说明：证据里若出现「σ / 正常波动倍数」，1 倍以内算正常起伏，"
+                       "2 倍以上才算真的变差。")
+        if not excl and not ev:
+            st.caption("本条异常没有额外的排除项与证据。")
+
+
+def _feature_body(att: dict) -> None:
+    """没有全景扫描时的兜底：把特征切片摊平成两列。"""
+    rows3 = _feature_rows(att)
+    if rows3:
+        with st.container(border=True):
+            st.dataframe(rows3, hide_index=True, **STRETCH,
+                         column_config={
+                             "项目": st.column_config.TextColumn("项目", width="medium"),
+                             "值": st.column_config.TextColumn("值", width="large"),
+                         })
+            st.caption("暂无可对比的历史数据，以上是归因所依据的关键数字。")
     else:
-        st.caption(str(agg.get("说明") or "当前没有可用的候选人"))
+        st.caption("暂无可展示的排查数据。")
 
-    # ⑧ 派给谁：主责单选 + 协同多选
-    # 为什么不是"一个 multiselect、第一位是主责"：multiselect 的返回顺序会随
-    # 取消再勾、默认值合并而变，靠它表示责任排序，迟早出现"系统记的主责
-    # 和店长以为的不是同一个人"。责任必须是独立字段，不是列表里的位置。
-    st.markdown("**派给谁**")
+
+def _advice_block(adv: list, roles: list, cands: list, staff_all: list) -> None:
+    """④ 建议动作 + 建议执行人。
+
+    执行人只是"按岗位挑推荐分最高的那个" —— 不是派单，指派权仍在店长手上。
+    该岗位当日没人上岗时，退回全员名单并标出状态（休息的可以叫回来），
+    而不是干巴巴一句"无人可派" —— 店长需要知道到底是哪个人。
+    """
+    if not adv:
+        return
+    import html as _html
+
+    name_by_id = {str(s.get("员工编号")): s.get("姓名")
+                  for s in (staff_all or []) if s.get("员工编号")}
+    on_duty: dict[str, list] = {}
+    for c in cands or []:
+        on_duty.setdefault(str(c.get("岗位") or ""), []).append(c)
+    all_by_role: dict[str, list] = {}
+    for s in staff_all or []:
+        all_by_role.setdefault(str(s.get("岗位") or ""), []).append(s)
+
+    def _pick(role: str) -> str:
+        if not role:
+            return "—"
+        pool = on_duty.get(role) or []
+        if pool:
+            best = max(pool, key=lambda c: float(c.get("得分") or 0))
+            sid = str(best.get("员工编号") or "")
+            nm = best.get("姓名") or name_by_id.get(sid) or sid
+            score = best.get("得分")
+            return f"{role} · {nm}" + (f"（{score} 分）" if score is not None else "")
+        others = all_by_role.get(role) or []
+        if others:
+            who = "、".join(str(s.get("姓名") or s.get("员工编号")) for s in others[:2])
+            status = str(others[0].get("在岗状态") or "") or "不在岗"
+            return f"{role} · {who}（{status}）"
+        return f"{role} · 无此岗位"
+
+    rows = []
+    for i, a in enumerate(adv, 1):
+        role = str(roles[i - 1] or "") if i - 1 < len(roles) else ""
+        who = _pick(role)
+        first = (i == 1)
+        badge_bg = "#7C3AED" if first else "#EDE9FE"
+        badge_fg = "#FFFFFF" if first else "#6D28D9"
+        tag = ('<span style="display:inline-block;margin-right:6px;padding:0 6px;'
+               'border-radius:4px;background:#7C3AED;color:#fff;font-size:11px;'
+               'line-height:16px;vertical-align:1px;">首选</span>') if first else ""
+        rows.append(
+            '<div style="display:flex;gap:10px;padding:7px 0;'
+            + ('' if first and len(adv) == 1 else 'border-bottom:1px dashed #EAECF0;')
+            + '">'
+            f'<div style="flex:none;width:20px;height:20px;border-radius:50%;'
+            f'background:{badge_bg};color:{badge_fg};font-size:11px;font-weight:600;'
+            f'text-align:center;line-height:20px;margin-top:1px;">{i}</div>'
+            f'<div style="flex:1;font-size:13px;line-height:1.65;">{tag}{_html.escape(str(a))}</div>'
+            f'<div style="width:150px;flex:none;text-align:right;font-size:12px;'
+            f'color:#7A8494;line-height:1.65;">{_html.escape(who)}</div></div>')
+
+    st.markdown(
+        '<div style="background:#FAF5FF;border:1px solid #E6DDF5;border-radius:8px;'
+        f'padding:8px 14px;">{"".join(rows)}</div>',
+        unsafe_allow_html=True)
+
+
+def _verdict_note(att: dict) -> tuple[str, list[str]]:
+    """生成「怎么判出来的」+「排除了哪些」—— 全部用大白话。
+
+    两个来源，各答一半：
+      ① 全盘核对（15 项指标全查）—— 主依据，回答"到底哪些东西真的变差了"
+      ② 逐条排查（4 个常见原因）—— 补充，回答"哪几种解释被排掉了"
+
+    这句话不过 AI —— 它是排查结果的直接推论，谁都能复核。
+    所以措辞要能被店长当场核对：说"查了 14 项、只有 2 项变差"，不说"偏离σ 2.1"。
+    """
+    f = (att.get("特征切片") or {}).get("特征") or {}
+    srows = (f.get("_全景扫描") or {}).get("逐列") or []
+    checks = (f.get("_交叉验证") or {}).get("逐条结论") or []
+
+    notes: list[str] = []
+
+    if srows:
+        hit = [r for r in srows
+               if r.get("判定") == "恶化" and r.get("强度") in ("显著", "注意")]
+        clean = [r for r in srows if r.get("强度") == "持平"]
+        if hit:
+            names = "、".join(str(r.get("指标")) for r in hit)
+            line = (f"店里 {len(srows)} 项数据全查了一遍，只有「{names}」"
+                    f"这 {len(hit)} 项明显不对，另外 {len(clean)} 项都跟平时一样")
+        else:
+            line = (f"店里 {len(srows)} 项数据全查了一遍，没有一项明显不对"
+                    f"（{len(clean)} 项跟平时一样）")
+        if hit:
+            # 不用把「人员结构突变」这类系统原句再写一遍 —— 上一行已经是白话了，
+            # 这里再报一次术语，等于让店长重新卡一次。
+            line += " —— 和上面的结论对得上"
+        notes.append(line)
+
+    excl: list[str] = []
+    if checks:
+        worse = [c.get("支线") for c in checks if c.get("同步恶化") is True]
+        excl = [f'{c.get("支线")}：{plain_term(c.get("结论") or "")}'
+                for c in checks if c.get("同步恶化") is False]
+        miss = [c.get("支线") for c in checks if c.get("同步恶化") is None]
+        if worse:
+            notes.append(f"{len(checks)} 个常见原因逐个对过，"
+                         + ("每一条都同时变差，可能是几件事叠在一起"
+                            if len(worse) >= len(checks)
+                            else f'只有「{"、".join(str(w) for w in worse)}」这一条同时变差，'
+                                 "其他都排掉了"))
+        elif miss:
+            notes.append(f'{"、".join(str(m) for m in miss)} 这几项没数据，排不掉，'
+                         "结论只能算参考")
+        else:
+            notes.append(f"{len(checks)} 个常见原因逐个对过，一条都没变差"
+                         " —— 不是店里流程的问题，多半是外面需求变了")
+
+    return "；".join(notes), excl
+
+
+def _more_panels(att: dict, card: dict, feat: dict, agg: dict,
+                 staff: list[dict], anchor: str) -> None:
+    """详情底部的「更多依据」：多选胶囊，点哪个就地展开哪个。
+
+    这些内容原来各自是一个 expander，套在详情的 expander 里就是两层折叠；
+    现在统一收成一行胶囊，默认全收起、互不遮挡，也不再嵌套。
+    """
+    drill = feat.get("_下钻") or {}
+    cross = feat.get("_交叉验证") or {}
+    cands = agg.get("候选人") or []
+    opts: list[str] = []
+    if att.get("证据") or _verdict_note(att)[1]:
+        opts.append("判定证据")
+    if drill.get("触发信号") or drill.get("无法下钻"):
+        opts.append("下钻明细")
+    if cross.get("逐条结论"):
+        opts.append("业务研判")
+    if cands:
+        opts.append("候选人全表")
+    if card.get("reason"):
+        opts.append("原始触发依据")
+    if att.get("特征切片"):
+        opts.append("技术细节")
+    if not opts:
+        return
+
+    _sec("更多依据", "点开就地展开")
+    sel = st.pills("更多依据", opts, selection_mode="multi",
+                   key=f"more_{anchor}", label_visibility="collapsed") or []
+
+    if "判定证据" in sel:
+        _evidence_panel(att)
+    if "下钻明细" in sel:
+        _drill_panel(feat)
+    if "业务研判" in sel:
+        _biz_panel(cross)
+    if "候选人全表" in sel:
+        with st.container(border=True):
+            if agg.get("说明"):
+                st.caption(str(agg.get("说明")))
+            _candidate_table(cands, staff)
+            if agg.get("已排除"):
+                parts = []
+                for x in agg["已排除"][:6]:
+                    if isinstance(x, dict):
+                        parts.append(f'{x.get("员工编号", "?")}（{x.get("原因", "")}）')
+                    else:
+                        parts.append(str(x))
+                st.caption("已排除：" + "、".join(parts))
+    if "原始触发依据" in sel:
+        with st.container(border=True):
+            st.caption(str(card.get("reason") or "—"))
+    if "技术细节" in sel:
+        with st.container(border=True):
+            st.json(att.get("特征切片") or {}, expanded=False)
+            if att.get("备注"):
+                st.caption(str(att["备注"]))
+
+
+def _action_rail(card: dict, detail: dict, att: dict, agg: dict, status: str,
+                 anchor: str, closed: bool, draft: dict) -> None:
+    """右侧处置栏：所有写操作集中在这一栏。
+
+    参考 Linear 的 issue 详情 —— 左边只读、右边改状态和指派人。
+    原来的问题是写操作（指派/完成/忽略/退回/撤销）和只读依据交替铺满整列，
+    店长想点「确认完成」得先滚过 15 行扫描表和一大段建议动作。
+    """
+    import html as _html
+
     cands = agg.get("候选人") or []
     rec_ids = {str(c.get("员工编号")) for c in cands}
-    # 全部人员（含当日休息的）：店长可以打电话把人叫回来，
-    # 所以不能只给"在岗"的——排班之外的人也是他的人。
     staff_all = detail.get("all_staff") or []
     suggest = [s for s in (detail.get("suggest_team") or []) if str(s.get("员工编号"))]
     suggest_ids = [str(s["员工编号"]) for s in suggest]
+    info = detail.get("assign_info") or {}
+    trail = detail.get("trail") or []
 
+    # 状态徽标已经上移到顶部时效条，这里只留区块标题，避免同一个状态在屏幕上出现三次。
+    st.markdown('<div class="dt-rail-h">处置</div>', unsafe_allow_html=True)
+
+    # 窄栏放不下「岗位(班次) · 状态」，只留姓名 + 岗位，推荐人加一个星号
     labels: dict[str, str] = {}
     for s in staff_all:
         sid = str(s["员工编号"])
-        post, shift = str(s.get("岗位") or ""), str(s.get("班次") or "")
-        tail = f"{post}({shift})" if post and shift else (post or shift)
-        flags = []
-        if sid in rec_ids:
-            flags.append("⭐AI推荐")
-        if str(s.get("在岗状态") or "") not in ("", "在岗"):
-            flags.append(str(s.get("在岗状态")))
-        labels[sid] = (f'{s.get("姓名") or sid} - {tail}' if tail else str(s.get("姓名") or sid)) \
-            + (f" · {' · '.join(flags)}" if flags else "")
+        post = str(s.get("岗位") or "")
+        off = str(s.get("在岗状态") or "")
+        labels[sid] = (("★ " if sid in rec_ids else "")
+                       + str(s.get("姓名") or sid)
+                       + (f" · {post}" if post else "")
+                       + ("" if off in ("", "在岗") else f"（{off}）"))
 
-    if suggest:
-        st.caption("AI 建议组合：" + "、".join(
-            f'{s.get("姓名") or s.get("员工编号")}（{s.get("岗位")} · {s.get("班次")}）'
-            for s in suggest)
-            + "。您可以根据实际情况自由增删；主责在左侧单独选择 —— "
-              "协同只协助，不背超时与考核。")
-    elif not labels:
-        st.caption("当日排班表里没有可用人员，无法指派。")
+    if closed:
+        # 状态/处理组/收口时间已经在上方时效条里讲过了，这里只留「看细节」的入口，
+        # 不再重复一块 success 卡。
+        if status.startswith("已完成"):
+            with st.popover("查看本次复盘"):
+                _show_post_mortem(anchor)
+        with st.popover(f"处置轨迹（{len(trail)} 步）"):
+            _trail_block(trail)
+        return
 
-    # 默认值只影响"打开页面时选中谁"，不限制店长改成任何人
+    # ---------- 主责 / 协同 ----------
     default_lead = ""
-    if str(_draft.get("assignee") or "") in labels:
-        default_lead = str(_draft["assignee"])
+    if str(draft.get("assignee") or "") in labels:
+        default_lead = str(draft["assignee"])
     elif suggest_ids and suggest_ids[0] in labels:
         default_lead = suggest_ids[0]
     elif labels:
         default_lead = next((k for k in labels if k in rec_ids), list(labels)[0])
 
-    c1, c2 = st.columns([2, 3])
-    with c1:
-        lead = st.selectbox(
-            "主责（对结果负责）", list(labels) or ["—"],
-            index=(list(labels).index(default_lead) if default_lead in labels else 0),
-            format_func=lambda k: labels.get(k, k), key=f"lead_{anchor}_{status}")
+    lead = st.selectbox(
+        "主责（对结果负责）", list(labels) or ["—"],
+        index=(list(labels).index(default_lead) if default_lead in labels else 0),
+        format_func=lambda k: labels.get(k, k), key=f"lead_{anchor}_{status}")
     mate_opts = [k for k in labels if k != lead]
-    with c2:
-        mates = st.multiselect(
-            "协同（0~N 人，只协助）", mate_opts,
-            default=[k for k in suggest_ids[1:] if k in mate_opts],
-            format_func=lambda k: labels.get(k, k), key=f"mates_{anchor}_{status}")
+    mates = st.multiselect(
+        "协同（选填，只协助）", mate_opts,
+        default=[k for k in suggest_ids[1:] if k in mate_opts],
+        format_func=lambda k: labels.get(k, k),
+        placeholder="不派协同也可以", key=f"mates_{anchor}_{status}")
     mates = [m for m in mates if m != lead and m in labels]
     team = ([lead] if lead in labels else []) + mates
-
     if len(team) > 5:
-        st.warning("一次最多 5 人（1 主责 + 4 协同），已超出：请减少协同人数。")
+        st.warning("最多 5 人（1 主责 + 4 协同）")
 
     # 绕过 AI 推荐必须留痕：这是"人的判断覆盖系统建议"的唯一证据。
-    # 只对**主责**要求理由 —— 协同每人都写一段，店长会放弃系统去微信喊人。
     need_reason = lead in labels and lead not in rec_ids
     reason_assign = ""
     if need_reason:
-        st.warning(f"{labels.get(lead, lead)} 不在 AI 推荐名单里，派他做主责必须写明理由")
+        st.caption(f"{labels.get(lead, lead)} 不在推荐名单，派他做主责须写理由")
         reason_assign = st.text_area(
-            "指派理由（必填）", key=f"ar_{anchor}_{lead}", height=72,
-            value=(_draft.get("assign_reason") or "") if _draft else "",
+            "指派理由（必填）", key=f"ar_{anchor}_{lead}", height=68,
+            value=(draft.get("assign_reason") or "") if draft else "",
             placeholder="例：该批次客诉涉及验配参数，只有他做过这批客户")
 
-    if st.button("指派", key=f"asg_{anchor}_{status}", **STRETCH,
-                 disabled=not team or len(team) > 5
-                 or status.startswith(("已完成", "已忽略"))):
+    if st.button("重新指派" if status.startswith("已指派") else "指派",
+                 key=f"asg_{anchor}_{status}",
+                 # 已指派时「指派」不再是主操作：主按钮留给「确认完成」，
+                 # 否则一屏两个蓝按钮，看不出下一步该点哪个。
+                 type=("secondary" if status.startswith("已指派") else "primary"),
+                 **STRETCH, disabled=not team or len(team) > 5):
         if need_reason and len(reason_assign.strip()) < 4:
-            st.error("派给非 AI 推荐的主责必须写理由（至少 4 个字）")
+            st.error("派给非推荐主责必须写理由（至少 4 个字）")
         else:
             out, e = _write_guard(api.assign_anomaly, anchor, store, day, team,
                                   "", reason_assign.strip(), status)
@@ -581,146 +1469,74 @@ def _detail_body(card: dict, detail: dict, unit: str) -> None:
             else:
                 _flash(out, "success",
                        f'{anchor} 已指派：主责 {labels.get(lead, lead)}'
-                       + (f'，协同 {len(mates)} 人' if mates else "（无协同）")
-                       + "（完成后填写三栏复盘，提交即归档为已完成）")
+                       + (f'，协同 {len(mates)} 人' if mates else "（无协同）"))
 
-    # ⑨ 当前状态卡 + 超时提醒
-    info = detail.get("assign_info") or {}
-    if status.startswith("已指派") and info:
-        _status_card(info)
-    elif status.startswith(("已完成", "已忽略")):
-        _who = info.get("team_text") or card.get("assignee_name") or card.get("assignee") or ""
-        st.success(f"已关闭：{status} · {_who} "
-                   f"· {card.get('disposed_at') or ''}")
-        if status.startswith("已完成"):
-            _show_post_mortem(anchor)
-
-    # ⑩ 操作按钮组
-    # 状态机：待处理 →（指派）→ 已指派 →（三栏复盘 + 自我确认）→ 已完成
-    # 不做"员工上报 → 店长验收"双角色：没有外部工单系统时，再插一道验收
-    # 只是把同一个人在两个页面点两次；强制复盘才是真正的交付门槛。
-    closed = status.startswith(("已完成", "已忽略"))
-
-    if not closed:
-        st.markdown("**处理动作：**")
-        b1, b2, b3 = st.columns(3)
-        if b1.button("✅ 确认完成", key=f"done_{anchor}", **STRETCH,
-                     help="确认完成后必须填写三栏结构化复盘，提交即归档并沉淀到经验库"):
-            st.session_state[f"pm_open_{anchor}"] = True
-        if b2.button("✖ 退回", key=f"back_{anchor}", **STRETCH):
-            st.session_state[f"bk_open_{anchor}"] = True
-        if b3.button("🚫 忽略 / 误报", key=f"ign_{anchor}", **STRETCH):
-            st.session_state[f"ig_open_{anchor}"] = True
-
-        if status.startswith("已指派"):
-            if st.button("↩ 撤销本次指派（回到待处理）", key=f"undo_{anchor}", **STRETCH):
-                out, e = _write_guard(api.dispose, anchor, store, day, "撤销指派",
-                                      "", "", "撤销指派", status)
-                if e:
-                    st.error(e)
-                else:
-                    _flash(out, "warning", f'{anchor} 指派已撤销')
-
-        # 退回 / 忽略都必须写理由：这两类动作等于放弃当前处置路径，
-        # 没有理由事后无法回答"为什么这条没人管了"。
-        if st.session_state.get(f"bk_open_{anchor}"):
-            bk = st.text_area("退回理由（必填）", key=f"bk_{anchor}", height=72,
-                              placeholder="例：该客户已改约到下周，当日无法处置")
-            if st.button("确认退回", key=f"bkok_{anchor}", **STRETCH):
-                if len((bk or "").strip()) < 4:
-                    st.error("退回必须写理由（至少 4 个字）")
-                else:
-                    out, e = _write_guard(api.dispose, anchor, store, day, "退回",
-                                          "", "", bk.strip(), status)
-                    if e:
-                        st.error(e)
-                    else:
-                        st.session_state.pop(f"bk_open_{anchor}", None)
-                        st.session_state["flash"] = ("warning", f'{anchor} 已退回，回到待处理')
-                        st.rerun()
-
-        if st.session_state.get(f"ig_open_{anchor}"):
-            if _draft.get("ignore_reason"):
-                st.caption(f'🧠 Agent 依据（可改）：{_draft["ignore_reason"]}')
-            ig = st.text_area("忽略理由（必填）", key=f"ig_{anchor}", height=72,
-                              value=(_draft.get("ignore_reason") or "") if _draft else "",
-                              placeholder="例：大促当日客流正常波动，规则阈值不适用",
-                              on_change=_make_ig_change(anchor))
-            if st.session_state.get(f"thr_hint_{anchor}"):
-                st.warning("理由里提到阈值问题？「忽略」只处理这一条，不会改变判定标准。"
-                           "请到「系统配置 → ① 阈值参数」正式发起申请，由总经理审批。")
-                if st.button("去发起阈值申请", key=f"thr_goto_{anchor}", **STRETCH):
-                    st.session_state["thr_apply_reason"] = st.session_state.get(
-                        f"ig_{anchor}", "")
-                    st.session_state["thr_apply_open"] = True
-                    st.session_state["thr_nav_pend"] = "settings"
-                    st.rerun()
-            if st.button("确认忽略", key=f"igok_{anchor}", **STRETCH):
-                if len((ig or "").strip()) < 4:
-                    st.error("忽略必须写理由（至少 4 个字）")
-                else:
-                    out, e = _write_guard(api.dispose, anchor, store, day, "已忽略",
-                                          "", "", ig.strip(), status)
-                    if e:
-                        st.error(e)
-                    else:
-                        st.session_state.pop(f"ig_open_{anchor}", None)
-                        st.session_state["flash"] = ("warning", f'{anchor} 已标记忽略')
-                        st.rerun()
-
-        if st.session_state.get(f"pm_open_{anchor}"):
-            _post_mortem_form(card, detail, status, anchor)
-
-    # ⑪ 底部功能栏
-    st.divider()
-    # 轨迹单独占整行：之前塞在 1/4 宽的列里，"时间 + 动作 + 状态变化"会被折成三四行，
-    # 审计记录看不清就等于没有。
-    _trail = detail.get("trail") or []
-    with st.expander(f"🧾 处置轨迹（{len(_trail)} 步）", expanded=False):
-        if not _trail:
-            st.caption("还没有处置记录")
-        for t in _trail:
-            line = (f"**{t.get('at')}**　{t.get('action')}"
-                    f"　·　{t.get('owner') or '—'}"
-                    f"　　`{t.get('status_before')} → {t.get('status_after')}`")
-            if t.get("reason"):
-                line += f"　　*{t['reason']}*"
-            st.markdown(line)
-        st.caption("轨迹只读：每次指派、退回、完成、忽略都会自动留一条，用于复盘和追责。")
-
-    f2, f3, f4 = st.columns(3)
-    with f2:
-        if st.button("🧠 交给 Agent 分析", key=f"ask_{anchor}", **STRETCH,
-                     help="带本条异常的上下文跳转到 Agent 工作台；分析后把依据带回这里，由你确认执行"):
-            st.session_state["agent_focus_in"] = anchor
-            st.session_state["agent_nav_pend"] = "agent"
-            st.rerun()
-    with f3:
-        if st.button("📝 提交处理反馈", key=f"fb_{anchor}", **STRETCH):
-            st.session_state[f"fb_open_{anchor}"] = True
-    with f4:
-        if st.button("📤 推送到飞书", key=f"push_{anchor}", **STRETCH):
-            out, e = _guard(api.push_anomaly, anchor, store, day, lookback)
+    if status.startswith("已指派"):
+        if st.button("撤销指派", key=f"undo_{anchor}", type="tertiary", **STRETCH):
+            out, e = _write_guard(api.dispose, anchor, store, day, "撤销指派",
+                                  "", "", "撤销指派", status)
             if e:
                 st.error(e)
             else:
-                (st.success if out.get("ok") else st.warning)(out.get("msg"))
-                st.code(out.get("preview") or "", language="text")
+                _flash(out, "warning", f'{anchor} 指派已撤销')
 
-    if st.session_state.get(f"fb_open_{anchor}"):
-        note = st.text_area("处理反馈", key=f"note_{anchor}",
-                            placeholder="例：已复核排班，确认是高峰工位不足")
-        if st.button("提交反馈", key=f"sendfb_{anchor}", **STRETCH,
-                     disabled=not (note or "").strip()):
-            out, e = _write_guard(api.dispose, anchor, store, day, "反馈",
-                                  "", "", note.strip(), status)
-            if e:
-                st.error(e)
-            else:
-                st.session_state["flash"] = ("success", "反馈已记录")
-                st.rerun()
+    # ---------- 收尾动作 ----------
+    # 三个动作都要写字，统一弹模态：点完就地填，不用先滑到页面底部。
+    st.markdown('<div style="height:4px;"></div>', unsafe_allow_html=True)
 
-    # ⑫ 下载
+    def _open(kind: str) -> None:
+        """同一时刻只允许一个浮层：先清掉另外两个的标记。"""
+        for k in ("pm", "bk", "ig"):
+            st.session_state.pop(f"{k}_open_{anchor}", None)
+        st.session_state[f"{kind}_open_{anchor}"] = True
+        st.session_state["dialog_anchor"] = anchor
+
+    # 主按钮跟着状态走：未指派时「指派」是主操作，指派后交接给「确认完成」。
+    assigned = status.startswith("已指派")
+    b1, b2 = st.columns(2)
+    if b1.button("确认完成", key=f"done_{anchor}", **STRETCH,
+                 type=("primary" if assigned else "secondary"),
+                 help="填三栏结构化复盘，提交即归档并沉淀到经验库"):
+        _open("pm")
+    if b2.button("忽略", key=f"ign_{anchor}", **STRETCH,
+                 help="误报或无需处置时使用，须写理由"):
+        _open("ig")
+    if st.button("退回待处理", key=f"back_{anchor}", type="tertiary", **STRETCH):
+        _open("bk")
+
+    # 状态与等待时长已经上移到详情顶部时效条（`_status_strip`），
+    # 这里不再重复一张绿色状态卡，右栏只留动作和依据入口。
+
+    # ---------- 依据与轨迹 ----------
+    if cands:
+        with st.popover(f"推荐依据（{len(cands)} 人）"):
+            _name_by_id = {str(s.get("员工编号")): s.get("姓名")
+                           for s in staff_all if s.get("员工编号")}
+            top = sorted(cands, key=lambda c: -float(c.get("得分") or 0))[:3]
+            for c in top:
+                why = "；".join(c.get("匹配理由") or [])
+                _sid = str(c.get("员工编号") or "")
+                st.markdown(
+                    f'**{c.get("姓名") or _name_by_id.get(_sid) or _sid}**'
+                    f'　{c.get("岗位") or ""}　'
+                    f'<span style="color:#1F7A3D;">{c.get("得分") or "—"} 分</span>'
+                    + (f'<div class="dt-cap">{_html.escape(why)}</div>' if why else ""),
+                    unsafe_allow_html=True)
+            st.caption("表格见左侧「更多依据 → 候选人全表」")
+    st.markdown(
+        f'<div class="dt-cap" style="margin-top:8px;">'
+        f'系统只排序推荐，指派由你确认；完成后必须填三栏复盘。</div>',
+        unsafe_allow_html=True)
+
+    with st.popover(f"处置轨迹（{len(trail)} 步）"):
+        _trail_block(trail)
+
+    if st.button("交给 Agent 分析", key=f"ask_{anchor}", type="tertiary", **STRETCH,
+                 help="带本条异常上下文跳到 Agent 工作台，分析后把依据带回这里"):
+        st.session_state["agent_focus_in"] = anchor
+        st.session_state["agent_nav_pend"] = "agent"
+        st.rerun()
+
     all_items, _ = _guard(api.get_anomalies, store, day, lookback)
     rows = (all_items or {}).get("items") or [card]
     csv_lines = ["异常编号,门店,日期,类型,严重度,规则,状态,主责,协同,触发依据"]
@@ -732,16 +1548,161 @@ def _detail_body(card: dict, detail: dict, unit: str) -> None:
                 "、".join(str(x) for x in _team[1:]),
                 str(it.get("reason") or "").replace(",", "，")]
         csv_lines.append(",".join('"' + str(v or "").replace('"', "'") + '"' for v in vals))
-    st.download_button("⬇ 下载当日异常清单（CSV）",
+    st.download_button("导出当日清单 CSV",
                        "\n".join(csv_lines).encode("utf-8-sig"),
                        file_name=f"anomalies_{store}_{day}.csv",
-                       mime="text/csv", key=f"dl_{anchor}")
+                       mime="text/csv", key=f"dl_{anchor}", type="tertiary",
+                       **STRETCH)
+
+
+def _trail_block(trail: list) -> None:
+    if not trail:
+        st.caption("还没有处置记录")
+        return
+    for t in trail:
+        line = (f"**{t.get('at')}**　{t.get('action')}"
+                f"　·　{t.get('owner') or '—'}")
+        st.markdown(line)
+        st.caption(f"{t.get('status_before')} → {t.get('status_after')}"
+                   + (f"　·　{t.get('reason')}" if t.get("reason") else ""))
+
+
+def _detail_body(card: dict, detail: dict, unit: str) -> None:
+    card = detail.get("card") or card
+    att = detail.get("attribution") or {}
+    agg = detail.get("assignees") or {}
+    metric = detail.get("metric") or {}
+    anchor = str(card["id"])
+    status = str(card.get("status") or "待处理")
+    sev = str(card.get("severity") or "低")
+    closed = status.startswith(("已完成", "已忽略"))
+    # Agent 工作台带来的依据草稿只对上一条异常生效，且可改可清空
+    _draft = st.session_state.get("agent_draft") or {}
+    if str(_draft.get("anomaly_id") or "") != anchor:
+        _draft = {}
+
+    feat = (att.get("特征切片") or {}).get("特征") or {}
+    scan = feat.get("_全景扫描") or {}
+    srows = scan.get("逐列") or []
+    adv = att.get("建议") or []
+
+    # 第一块就是「现在是谁、等了多久、超没超时」——原来散落在右栏绿色卡和黄色提示里，
+    # 藏在长内容的下面。放最上面，无论后面多长都不用找。
+    _status_strip(card, detail, status)
+
+    # 两栏：左只读（结论 → 现象 → 建议），右处置。
+    # 阅读顺序就是判断顺序，写操作始终在视线内，不用滚到底再滚回来。
+    left, right = st.columns([7, 3], gap="large")
+
+    with left:
+        _verdict_strip(att, srows, scan, len(adv), sev)
+        _sec("现象", "客观数字，不含判断")
+        _phenomenon(card, metric, unit, detail.get("trend"))
+        # 建议动作放在排查表之前：店长打开详情是为了决定「做什么、派给谁」，
+        # 右侧的指派按钮就在同一屏，不该为了看建议先滚过 14 行扫描表。
+        # 排查表退到后面当「复核依据」——要较真的时候再往下看。
+        if adv:
+            _sec("建议动作", f"{len(adv)} 条 · 按优先级排序，第 1 条为首选")
+            _advice_block(adv, att.get("建议岗位") or [], agg.get("候选人") or [],
+                          detail.get("all_staff") or [])
+        _sec("排查依据", plain_term(str(scan.get("扫描口径")
+                                     or "近 7 天平时水平 · 全店数据全查一遍")))
+        if srows:
+            _scan_table(srows, scan, anchor)
+        else:
+            _feature_body(att)
+        _more_panels(att, card, feat, agg, detail.get("all_staff") or [], anchor)
+
+    with right:
+        _action_rail(card, detail, att, agg, status, anchor, closed, _draft)
+
+    # 需要写字的表单不再铺在页面底部：点动作按钮后以模态浮层打开。
+    # 这样既不用先滑到详情末尾，也不会把只读区越撑越长。
+    if closed:
+        return
+    if st.session_state.get(f"pm_open_{anchor}"):
+        _post_mortem_form(card, detail, status, anchor)
+    if st.session_state.get(f"bk_open_{anchor}"):
+        _back_form(anchor, status, card)
+    if st.session_state.get(f"ig_open_{anchor}"):
+        _ignore_form(anchor, status, _draft, card)
+
+
+@st.dialog("退回待处理", on_dismiss=_dismiss_dialog)
+def _back_form(anchor: str, status: str, card: dict | None = None) -> None:
+    """退回理由：等于放弃当前处置路径，必须留痕。"""
+    if card:
+        st.caption(f"{card.get('type') or '异常'} · {anchor} · {status}")
+    bk = st.text_area("退回理由（必填）", key=f"bk_{anchor}", height=96,
+                      placeholder="例：该客户已改约到下周，当日无法处置")
+    c1, c2 = st.columns([1, 1])
+    if c1.button("确认退回", key=f"bkok_{anchor}", type="primary", **STRETCH):
+        if len((bk or "").strip()) < 4:
+            st.error("退回必须写理由（至少 4 个字）")
+        else:
+            out, e = _write_guard(api.dispose, anchor, store, day, "退回",
+                                  "", "", bk.strip(), status)
+            if e:
+                st.error(e)
+            else:
+                _dismiss_dialog()
+                st.session_state["flash"] = ("warning", f'{anchor} 已退回，回到待处理')
+                st.rerun()
+    if c2.button("取消", key=f"bkok_c_{anchor}", type="tertiary", **STRETCH):
+        _dismiss_dialog()
+        st.rerun()
+
+
+@st.dialog("忽略 / 误报", on_dismiss=_dismiss_dialog)
+def _ignore_form(anchor: str, status: str, draft: dict,
+                 card: dict | None = None) -> None:
+    """忽略理由：提到阈值就顺手把人引到正式申请，避免用「忽略」绕开规则。"""
+    if card:
+        st.caption(f"{card.get('type') or '异常'} · {anchor} · {status}")
+    if draft.get("ignore_reason"):
+        st.caption(f'Agent 依据（可改）：{draft["ignore_reason"]}')
+    ig = st.text_area("忽略理由（必填）", key=f"ig_{anchor}", height=96,
+                      value=(draft.get("ignore_reason") or "") if draft else "",
+                      placeholder="例：大促当日客流正常波动，规则阈值不适用",
+                      on_change=_make_ig_change(anchor))
+    if st.session_state.get(f"thr_hint_{anchor}"):
+        st.warning("理由里提到阈值问题？「忽略」只处理这一条，不会改变判定标准。"
+                   "请到「系统配置 → ① 阈值参数」正式发起申请，由总经理审批。")
+    c1, c2 = st.columns([1, 1])
+    if c1.button("确认忽略", key=f"igok_{anchor}", type="primary", **STRETCH):
+        if len((ig or "").strip()) < 4:
+            st.error("忽略必须写理由（至少 4 个字）")
+        else:
+            out, e = _write_guard(api.dispose, anchor, store, day, "已忽略",
+                                  "", "", ig.strip(), status)
+            if e:
+                st.error(e)
+            else:
+                _dismiss_dialog()
+                st.session_state["flash"] = ("warning", f'{anchor} 已标记忽略')
+                st.rerun()
+    if st.session_state.get(f"thr_hint_{anchor}"):
+        if c2.button("去发起阈值申请", key=f"thr_goto_{anchor}", **STRETCH):
+            st.session_state["thr_apply_reason"] = st.session_state.get(f"ig_{anchor}", "")
+            st.session_state["thr_apply_open"] = True
+            st.session_state["thr_nav_pend"] = "settings"
+            _dismiss_dialog()
+            st.rerun()
+    else:
+        if c2.button("取消", key=f"igok_c_{anchor}", type="tertiary", **STRETCH):
+            _dismiss_dialog()
+            st.rerun()
 
 
 def anomaly_card(card: dict, metrics_by_key: dict, expanded: bool = False) -> None:
     sev = str(card.get("severity") or "低")
     cls = SEV_CLS.get(sev, "low")
-    meta = metrics_by_key.get(ANOMALY_TO_KEY.get(str(card.get("metric_key")), ""), {})
+    # 后端返回的 metrics[].key 是中文指标名，优先按中文直接取；
+    # 旧数据里 metric_key 是英文别名，才走 ANOMALY_TO_KEY 兜底。
+    _mk = str(card.get("metric_key") or "")
+    meta = (metrics_by_key.get(_mk)
+            or metrics_by_key.get(ANOMALY_TO_KEY.get(_mk, ""), {})
+            or {})
     unit = meta.get("unit", card.get("unit", ""))
 
     delta_txt = "—"
@@ -753,7 +1714,8 @@ def anomaly_card(card: dict, metrics_by_key: dict, expanded: bool = False) -> No
     parts = []
     if meta or card.get("value") is not None:
         parts.append(f"本期 <b>{fmt_value(card.get('value'), unit)}</b>")
-        parts.append(f"基线 <b>{fmt_baseline(card.get('baseline'), unit)}</b>")
+        # 写「平时」不写「基线」：这一行是列表上最先被读到的字，术语会先绊一下
+        parts.append(f"平时 <b>{fmt_baseline(card.get('baseline'), unit)}</b>")
     parts.append(f"<b>{sev}</b>")
 
     status = str(card.get("status") or "待处理")
@@ -795,35 +1757,51 @@ def page_today() -> None:
     sev = {"高": 0, "中": 0, "低": 0}
     for it in items:
         sev[str(it.get("severity") or "低")] = sev.get(str(it.get("severity") or "低"), 0) + 1
-    main_color = ("var(--v3-green)" if not items
-                  else ("var(--v3-red)" if sev["高"] else "var(--v3-orange)"))
-    cards = [
-        (len(items), "最新经营日异常", main_color),
-        (sev["高"], "严重（需立即处理）", "var(--v3-red)" if sev["高"] else "var(--v3-gray)"),
-        (sev["中"], "关注（今日内看）", "var(--v3-orange)" if sev["中"] else "var(--v3-gray)"),
-        (sev["低"], "观察（暂不用管）", "var(--v3-blue)" if sev["低"] else "var(--v3-gray)"),
-    ]
-    cards_html = "".join(
-        f'<div style="background:var(--v3-card);border:1px solid var(--v3-line);'
-        f'border-radius:var(--v3-radius);padding:12px 14px;">'
-        f'<div style="font-size:25px;font-weight:700;line-height:1.2;color:{color};">{num}</div>'
-        f'<div style="color:var(--v3-sub);font-size:12px;margin-top:2px;">{label}</div></div>'
-        for num, label, color in cards)
-    st.markdown(
-        f'<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(148px,1fr));'
-        f'gap:10px;margin:2px 0 10px;">{cards_html}</div>'
-        f'<div class="v3-tip">{stats.get("tip", "")}</div>',
-        unsafe_allow_html=True)
+    closed_cnt = sum(1 for it in items
+                     if str(it.get("status") or "").startswith(("已完成", "已忽略")))
+    open_cnt = len(items) - closed_cnt
 
-    if st.toggle("📊 看该经营日四项指标", value=False, key="show_metric_detail"):
+    _page_head(
+        "异常处置",
+        "T-1 经营日检出的异常：先看归因，再派人与限期，收口时补三段复盘。",
+        chips=[(f"待收口 {open_cnt}", "warn" if open_cnt else "ok"),
+               (f"已收口 {closed_cnt}", "ok" if closed_cnt else "")])
+    _kpi_row([
+        {"value": len(items), "label": "本期异常",
+         "tone": "bad" if items else "ok", "sub": "五项指标 · 五条规则"},
+        {"value": sev["高"], "label": "严重 · 立即处理",
+         "tone": "bad" if sev["高"] else "mute"},
+        {"value": sev["中"], "label": "关注 · 今日内看",
+         "tone": "warn" if sev["中"] else "mute"},
+        {"value": sev["低"], "label": "观察 · 暂不用管",
+         "tone": "info" if sev["低"] else "mute"},
+    ])
+    if stats.get("tip"):
+        st.caption(stats["tip"])
+
+    # 筛选与指标开关同一行：列表页的常规布局，别让控件独占一行
+    fc, tc = st.columns([4, 2], gap="small")
+    with fc:
+        pick = (st.segmented_control("状态筛选", ["全部", "待处理", "已指派", "已收口"],
+                                     default="全部", key="today_filter",
+                                     label_visibility="collapsed") or "全部")
+    with tc:
+        show_metrics = st.toggle("看该经营日五项指标", value=False, key="show_metric_detail")
+
+    if show_metrics:
         cols = st.columns(len(metrics) or 1)
         for col, m in zip(cols, metrics):
             with col:
                 render_metric_card(m)
-        st.caption(f"基线口径：{data.get('baseline_label', '')}")
+        st.caption(f"对比口径：{data.get('baseline_label', '')}")
 
-    if not items:
-        st.stop()
+    def _match(it: dict) -> bool:
+        st_ = str(it.get("status") or "待处理")
+        if pick == "全部":
+            return True
+        if pick == "已收口":
+            return st_.startswith(("已完成", "已忽略"))
+        return st_.startswith(pick)
 
     # 深链定位：从飞书卡片点进来时，只展示被点的那一条并直接展开详情，
     # 其他异常折叠在下面 —— 否则用户还得在列表里找"我刚才点的是哪条"。
@@ -844,7 +1822,18 @@ def page_today() -> None:
                     st.rerun()
             anomaly_card(_hit, by_key, expanded=True)
             st.stop()
-    for it in items:
+
+    shown = [it for it in items if _match(it)]
+    if not shown:
+        if items:
+            _empty(f"没有「{pick}」的异常",
+                   "把筛选切回「全部」可以看到本期全部记录。")
+        else:
+            _empty("本期没有异常",
+                   "五项指标都在正常波动范围内，不需要处置。")
+        st.stop()
+
+    for it in shown:
         anomaly_card(it, by_key)
 
 
@@ -859,40 +1848,49 @@ def page_week() -> None:
     dp = rep.get("处置", {})
     fb = rep.get("反馈", {})
     rng = rep.get("range", {})
-    st.caption(f"统计区间：**{cn_date(rng.get('start'))} ~ {cn_date(rng.get('end'))}**"
-               f"（以库里最后一次处置日倒推，不是系统当天）")
 
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("近 7 天操作", dp.get("触达", 0), help="指派/完成/忽略的留痕条数")
-    m2.metric("已闭环", dp.get("已闭环", 0),
-              delta=(f"待处理 {dp.get('待处理', 0)}" if dp.get("待处理") else None))
-    m3.metric("平均闭环", "—" if dp.get("平均闭环分钟") is None
-              else f"{dp['平均闭环分钟']} 分钟")
-    m4.metric("误报率", "—" if fb.get("误报率") is None else f"{fb['误报率']:.0%}",
-              help="判为「已忽略」的占比")
+    _page_head(
+        "每周复盘",
+        f"统计区间 {cn_date(rng.get('start'))} ~ {cn_date(rng.get('end'))}"
+        "（以库里最后一次处置日倒推，不是系统当天）",
+        chips=[(f"闭环 {dp.get('已闭环', 0)}", "ok" if dp.get("已闭环") else ""),
+               (f"待处理 {dp.get('待处理', 0)}",
+                "warn" if dp.get("待处理") else "ok")])
 
-    st.markdown("**① 各规则误报率**")
+    _kpi_row([
+        {"value": dp.get("触达", 0), "label": "近 7 天操作", "sub": "指派/完成/忽略的留痕条数"},
+        {"value": dp.get("已闭环", 0), "label": "已闭环",
+         "tone": "ok" if dp.get("已闭环") else "mute"},
+        {"value": "—" if dp.get("平均闭环分钟") is None else f"{dp['平均闭环分钟']} 分钟",
+         "label": "平均闭环"},
+        {"value": "—" if fb.get("误报率") is None else f"{fb['误报率']:.0%}",
+         "label": "误报率", "tone": "warn" if (fb.get("误报率") or 0) >= 0.3 else "",
+         "sub": "判为「已忽略」的占比"},
+    ])
+
+    _sec("各规则误报率", "样本不足时不给结论")
     rows = rep.get("各规则") or []
     if not rows:
-        st.caption("还没有处置记录，样本为零时不给结论。")
+        _empty("还没有处置记录", "误报率要靠「已忽略」累计，样本为零时不给结论。")
     else:
-        st.dataframe([{"规则": r["rule_code"], "报警数": r["报警数"], "反馈数": r["反馈数"],
-                       "误报数": r["误报数"],
+        st.dataframe([{"规则": r["rule_code"],
+                       "报警数": str(r["报警数"]), "反馈数": str(r["反馈数"]),
+                       "误报数": str(r["误报数"]),
                        "误报率": "—" if r["误报率"] is None else f"{r['误报率']:.0%}",
                        "覆盖率": "—" if r["覆盖率"] is None else f"{r['覆盖率']:.0%}"}
                       for r in rows], hide_index=True, **STRETCH)
 
-    st.markdown("**② 阈值调整建议**")
+    _sec("阈值调整建议", "样本 ≥ 5 且误报率 ≥ 30% 才提")
     tips = rep.get("阈值建议") or []
     if not tips:
-        st.caption("暂无建议（要求样本 ≥ 5 且误报率 ≥ 30%，避免被单条反馈带偏）。")
+        _empty("暂无调整建议", "样本不够或误报率未超线，避免被单条反馈带偏。")
     for t in tips:
         c1, c2 = st.columns([3, 1])
         with c1:
             st.markdown(f"**{t['规则']}** · 误报率 {t['误报率']} · 样本 {t['样本']}")
             st.caption(f"建议：{t['建议']}　依据：{t['依据']}")
         with c2:
-            st.caption("店长：去「系统配置 → ①」发起申请　总经理：审批时决定数值")
+            st.caption("店长：去「系统配置 → ①」发起申请　总经理：在「人审与审批」里决定")
 
 
 # ============================================================
@@ -904,7 +1902,13 @@ def page_rules() -> None:
         st.error(err)
         return
 
-    st.markdown("**各门店生效阈值**")
+    _page_head("规则与例外",
+               "阈值按门店覆盖、其余继承 DEFAULT；规则命中即报警，例外命中即抑制。",
+               chips=[(f"规则 {len(data.get('rules') or [])}", ""),
+                      (f"例外 {len(data.get('exceptions') or [])}", ""),
+                      (store, "info")])
+
+    _sec("各门店生效阈值", "空值 = 继承 DEFAULT")
     cfgs = data.get("store_configs") or []
     if cfgs:
         # 门店行只存差异，空值 = 继承 DEFAULT。显示 None 会让人以为参数丢了
@@ -912,19 +1916,19 @@ def page_rules() -> None:
         st.dataframe(cfgs, hide_index=True, **STRETCH)
         st.caption("`DEFAULT` 是全局兜底：门店只存与全局不同的参数，其余继承。")
     else:
-        st.caption("参数表为空。")
+        _empty("参数表为空", "检查 dim_rule / store_config 是否已初始化。")
 
-    st.markdown("**触发规则**")
+    _sec("触发规则", "编号 · 表达式 · 严重度映射")
     st.dataframe([{"编号": r["rule_code"], "规则": r["name"], "指标": r.get("metric_key"),
                    "表达式": r.get("expr"), "阈值": r.get("threshold"),
                    "严重度映射": r.get("severity_map"), "版本": r.get("version"),
                    "启用": "是" if r.get("active") else "否"}
                   for r in data.get("rules", [])], hide_index=True, **STRETCH)
 
-    st.markdown("**例外规则**（命中即抑制报警）")
+    _sec("例外规则", "命中即抑制报警")
     exs = data.get("exceptions") or []
     if not exs:
-        st.caption("没有例外规则。")
+        _empty("没有例外规则", "例外用于抑制已知的特殊日期，例如节假日客流波动。")
     else:
         st.dataframe([{"编号": r["ex_code"], "名称": r["name"], "条件": r.get("condition"),
                        "动作": r.get("action"), "启用": "是" if r.get("active") else "否"}
@@ -940,12 +1944,20 @@ def page_review() -> None:
         st.error(err)
         return
 
-    st.markdown("**① 待审经验**")
-    st.caption("店长提交「误报」并写了理由才会落在这里。确认后才进追问上下文 —— "
-               "个案的特殊性不该直接污染规则。")
     pend = data.get("pending_experiences") or []
+    applies = [a for a in data.get("threshold_applies") or [] if a.get("status") == "待审批"]
+    can_decide = bool(data.get("can_decide_threshold"))
+
+    _page_head(
+        "人审与审批",
+        "个案的经验不直接进规则，要人看过；阈值的每一次变动都在这里留痕。",
+        chips=[(f"待审经验 {len(pend)}", "warn" if pend else "ok"),
+               (f"待批申请 {len(applies)}", "warn" if applies else "ok"),
+               ("可审批" if can_decide else "只读", "info" if can_decide else "mute")])
+
+    _sec("待审经验", "店长提交「误报」并写了理由才会落在这里")
     if not pend:
-        st.info("没有待审条目。")
+        _empty("没有待审条目", "确认后的经验才会进入追问上下文的检索范围。")
     else:
         st.dataframe([{"经验编号": p["exp_id"], "内容": p["text"],
                        "来源": p.get("source"), "创建时间": p.get("created_at")}
@@ -954,7 +1966,7 @@ def page_review() -> None:
         pick = c1.selectbox("选择经验", [p["exp_id"] for p in pend], key="exp_pick",
                             format_func=lambda i: f"#{i} " + next(
                                 (p["text"][:30] for p in pend if p["exp_id"] == i), ""))
-        if c2.button("✅ 通过", key="exp_ok", **STRETCH):
+        if c2.button("✅ 通过", key="exp_ok", type="primary", **STRETCH):
             out, perr = _guard(api.submit_human_review, "experience", "approve",
                                "S01-M01", "", pick)
             if perr:
@@ -971,28 +1983,21 @@ def page_review() -> None:
                 st.session_state["flash"] = ("success", out.get("msg", "已驳回"))
                 st.rerun()
 
-    st.divider()
-    st.markdown("**② 阈值调整建议（来自周报）**")
+    _sec("阈值调整建议", "来自周报，样本 ≥ 5 且误报率 ≥ 30%")
     tips = data.get("threshold_suggestions") or []
     if not tips:
-        st.caption("暂无建议（要求样本 ≥ 5 且误报率 ≥ 30%）。")
+        _empty("暂无建议", "样本不够或误报率未超线，避免被单条反馈带偏。")
     for t in tips:
         c1, c2 = st.columns([3, 1])
         with c1:
             st.markdown(f"**{t['规则']}**（{t['rule_code']}）· 误报率 {t['误报率']} · 样本 {t['样本']}")
             st.caption(f"建议：{t['建议']}　依据：{t['依据']}")
         with c2:
-            st.caption("店长：去「系统配置 → ①」发起申请　总经理：审批时决定数值")
+            st.caption("店长：去「系统配置 → ①」发起申请　总经理：在「人审与审批」里决定")
 
-    st.divider()
-    st.markdown("**③ 待审批的阈值申请（店长提交）**")
-    st.caption("这里只做决策：总部按申请方向一键通过或驳回，系统自动调参；"
-               "要手动微调数值请去「系统配置」。")
-    can_decide = bool(data.get("can_decide_threshold"))
-    applies = [a for a in data.get("threshold_applies") or []
-               if a.get("status") == "待审批"]
+    _sec("待审批的阈值申请", "只做决策：按申请方向一键通过或驳回")
     if not applies:
-        st.caption("没有待审批的阈值申请。店长可在「系统配置 → ① 阈值参数」发起。")
+        _empty("没有待审批申请", "店长可在「系统配置 → ① 阈值参数」发起，理由必填。")
     for a in applies:
         plan = a.get("default_plan") or {}
         agree = ("同意放宽" if a.get("direction") == "放宽报警线"
@@ -1029,16 +2034,18 @@ def page_review() -> None:
     if not can_decide:
         st.caption("你是店长：只能查看申请状态；总部在这里一键决策。")
 
-    st.divider()
-    st.markdown("**④ 审批记录**")
+    _sec("审批记录", "每一次参数变动都能回溯到人和理由")
     done_applies = [a for a in data.get("threshold_applies") or []
                     if a.get("status") != "待审批"]
     if done_applies:
+        # None 会原样打印成 "None"，看着像数据坏了；空值统一显示成 "—"
         st.dataframe([{"申请号": a["apply_id"], "门店": a.get("store_id"),
                        "申请人": a.get("applicant"), "业务理由": a.get("reason"),
                        "方向": a.get("direction"), "状态": a.get("status"),
-                       "审批人": a.get("decided_by"), "参数": a.get("param_key"),
-                       "生效值": a.get("new_value"), "审批备注": a.get("approval_note"),
+                       "审批人": a.get("decided_by") or "—",
+                       "参数": a.get("param_key") or "—",
+                       "生效值": "—" if a.get("new_value") is None else a.get("new_value"),
+                       "审批备注": a.get("approval_note") or "—",
                        "时间": a.get("decided_at")}
                       for a in done_applies], hide_index=True, **STRETCH)
     else:
@@ -1056,26 +2063,37 @@ def page_review() -> None:
 # 5) 反馈记录
 # ============================================================
 def page_fb() -> None:
-    st.caption(f"范围：**{store}** · 每条都留了当时的处置结论和处理人 —— "
-               "事后审计看到的是当时那条判断，不是现在重算的。")
     rows, err = _guard(api.get_dispositions, store)
     if err:
         st.error(err)
         return
+
+    ignored = sum(1 for r in rows if str(r.get("status_after", "")).startswith("已忽略"))
+    done = sum(1 for r in rows if str(r.get("status_after", "")).startswith("已完成"))
+    _page_head("处置留痕",
+               "每条记录都留着当时的处置结论和处理人 —— 事后审计看到的是当时那条判断，不是现在重算的。",
+               chips=[(f"{store}", "info"), (f"共 {len(rows)} 条", "")])
+
+    _kpi_row([
+        {"value": len(rows), "label": "记录总数", "sub": "指派/完成/忽略/退回"},
+        {"value": done, "label": "已闭环", "tone": "ok" if done else "mute"},
+        {"value": ignored, "label": "判为忽略（误报）",
+         "tone": "warn" if ignored else "mute"},
+        {"value": len(rows) - done - ignored, "label": "其他动作",
+         "tone": "info" if rows else "mute", "sub": "指派 / 撤销 / 退回"},
+    ])
+
     if not rows:
-        st.info("还没有记录。在「昨日异常」的详情里提交第一条处置。")
+        _empty("还没有记录", "在「异常处置」的详情里提交第一条处置后，这里就会出现留痕。")
         return
 
+    _sec("全部记录", "按时间倒序")
     st.dataframe([{"时间": r.get("at"), "异常编号": r.get("anomaly_id"),
                    "日期": r.get("biz_date"), "动作": r.get("action"),
                    "主责": r.get("owner_name") or r.get("owner"),
                    "协同": "、".join(x for x in (r.get("team") or [])[1:]),
                    "状态": f"{r.get('status_before')} → {r.get('status_after')}",
                    "理由": r.get("reason")} for r in rows], hide_index=True, **STRETCH)
-    c1, c2, c3 = st.columns(3)
-    c1.metric("记录总数", len(rows))
-    c2.metric("判为忽略（误报）", sum(1 for r in rows if str(r.get("status_after", "")).startswith("已忽略")))
-    c3.metric("已闭环", sum(1 for r in rows if str(r.get("status_after", "")).startswith("已完成")))
     st.caption("注：「这条判断准不准」的一键反馈入口在异常详情页，下一阶段接入 fact_feedback。")
 
 
@@ -1083,16 +2101,92 @@ def page_fb() -> None:
 # 6) OA 回传
 # ============================================================
 def page_oa() -> None:
-    st.warning("飞书推送后端尚未接入（本阶段范围：数据与 UI）。"
-               "下面按即将发送的格式生成文案，配置 Webhook 后由后端直发。")
+    st_title = "飞书协同"
+    fs_st, ferr = _guard(api.get_feishu_status)
     rows, err = _guard(api.get_dispositions, store)
+
+    chan = (fs_st or {}).get("channel") or ("未知" if ferr else "未配置")
+    linked = bool((fs_st or {}).get("connected"))
+    _page_head(
+        st_title,
+        "指派与撤销指派会自动同步到飞书群；完成、忽略、退回不发群，避免刷屏。",
+        chips=[(chan, "ok" if (fs_st or {}).get("webhook_configured") or linked else "bad"),
+               ("长连接已建立" if linked else "长连接未建立",
+                "ok" if linked else "mute")])
+
+    if ferr:
+        st.warning(ferr)
+    else:
+        _kpi_row([
+            {"value": (fs_st or {}).get("group_count", 0), "label": "已配置的群",
+             "tone": "ok" if (fs_st or {}).get("group_count") else "mute",
+             "sub": "一条 webhook 对应一个群"},
+            {"value": "已连接" if linked else "未连接", "label": "应用长连接",
+             "tone": "ok" if linked else "mute", "sub": "双向交互走这条"},
+            {"value": (fs_st or {}).get("events", 0), "label": "已收到卡片回调",
+             "tone": "info" if (fs_st or {}).get("events") else "mute"},
+        ])
+        st.caption((fs_st or {}).get("hint") or "")
+
+        # 接管范围单独说清楚：没绑群的门店，一条消息都不会出，
+        # 也不会"借"别的店的群发 —— 这正是 S02 群不该出现 S03 数据的原因
+        push = (fs_st or {}).get("push_stores") or []
+        unbound = (fs_st or {}).get("unbound") or []
+        cc1, cc2 = st.columns(2)
+        with cc1:
+            st.markdown(
+                '<div style="font-size:13px;line-height:1.8;">'
+                '<span style="color:#7A8494;">参与群推送的门店</span><br>'
+                f'<b>{"、".join(push) if push else "—"}</b></div>',
+                unsafe_allow_html=True)
+        with cc2:
+            st.markdown(
+                '<div style="font-size:13px;line-height:1.8;">'
+                '<span style="color:#7A8494;">有数据但不出群（未绑定群）</span><br>'
+                f'<b style="color:{"#9A6A16" if unbound else "#1F7A3D"};">'
+                f'{"、".join(unbound) if unbound else "无"}</b></div>',
+                unsafe_allow_html=True)
+        if unbound:
+            st.caption("这些门店的数据只在 Web 端可见，不会推送到任何群；"
+                       "要接管，给它建群机器人后把地址加进 SENTINEL_FEISHU_WEBHOOKS。")
+
+        # 逐群测试：每个群单独发一张，确认"哪个尾号是哪个群"
+        groups = (fs_st or {}).get("groups") or []
+        _sec("群与门店绑定", "别名就是群名；尾号用于和飞书里的机器人对上号")
+        if not groups:
+            _empty("还没有配置群", "在 .env 里配 SENTINEL_FEISHU_WEBHOOKS=群名=地址")
+        for g in groups:
+            c1, c2, c3 = st.columns([3, 3, 1])
+            with c1:
+                alias = g.get("alias") or "DEFAULT"
+                bound = g.get("store") or ""
+                tail = g.get("tail") or ""
+                head = (f'<b>{alias}</b>'
+                        f'<span style="color:#98A2B3;margin-left:8px;">尾号 {tail}</span>')
+                head += (f'<span style="color:#1F7A3D;margin-left:8px;">→ 门店 {bound}</span>'
+                         if bound else
+                         '<span style="color:#9A6A16;margin-left:8px;">→ 默认群（未绑定门店）</span>')
+                st.markdown(f'<div style="font-size:13px;line-height:1.7;">{head}</div>',
+                            unsafe_allow_html=True)
+            with c2:
+                st.caption("该群的异常、日报、催办只发这里")
+            with c3:
+                if st.button("发测试卡", key=f"fs_test_{alias}", **STRETCH):
+                    out, e = _guard(api.send_feishu_test_card, alias=alias,
+                                    store_id=store, biz_date=day)
+                    if e:
+                        st.error(e)
+                    else:
+                        st.success(out.get("msg") or "已发送")
+
     if err:
         st.error(err)
         return
-    if not rows:
-        st.caption("还没有可回传的处置记录。")
-        return
 
+    _sec("推送预览", "按即将发送的格式生成，取最近一条处置")
+    if not rows:
+        _empty("还没有可回传的处置记录", "先在「异常处置」里指派一条，这里就会出现群消息预览。")
+        return
     latest = rows[-1]
     preview = (f"【异常处置】{latest.get('action')}\n"
                f"门店：{latest.get('store_id')}\n"
@@ -1101,9 +2195,7 @@ def page_oa() -> None:
                f"处理人：{latest.get('owner') or '—'}\n"
                f"状态：{latest.get('status_before')} → {latest.get('status_after')}\n"
                f"理由：{latest.get('reason') or '—'}")
-    st.markdown("**推送预览**")
     st.code(preview, language="text")
-    st.caption("推送记录表（fact_push_log）随飞书接入一并迁移。")
 
 
 # ============================================================
@@ -1111,23 +2203,29 @@ def page_oa() -> None:
 # ============================================================
 def page_health() -> None:
     h = boot["health"]
-    st.markdown("**① 五张核心表的体检结果**")
+    _page_head("数据体检",
+               "五张核心表的完整性、行数与访问审计；出问题先看这里，再查具体页面。",
+               chips=[("数据已就绪" if h.get("ok") else "数据缺失",
+                       "ok" if h.get("ok") else "bad"),
+                      (f"{store}", "info")])
+
+    _sec("五张核心表", "状态 / 行数 / 覆盖区间")
     st.dataframe([{"数据表": r["数据表"], "状态": r["状态"], "行数": r["行数"],
                    "覆盖区间": r.get("覆盖区间"), "说明": r.get("说明")}
                   for r in h.get("rows", [])], hide_index=True, **STRETCH)
     st.caption(h.get("summary", ""))
 
-    st.markdown("**② 各表行数（前端只读接口返回，不直连库）**")
+    _sec("各表行数", "前端只读接口返回，不直连库")
     st.dataframe([{"表": k, "行数": v} for k, v in boot.get("rows", {}).items()],
                  hide_index=True, **STRETCH)
 
-    st.markdown("**③ 处置留痕（当前门店全部）**")
+    _sec("处置留痕", "当前门店全部")
     rows, err = _guard(api.get_dispositions, store)
     if err:
         st.error(err)
         return
     if not rows:
-        st.caption("暂无留痕。")
+        _empty("暂无留痕", "还没有任何处置动作。")
     else:
         st.dataframe([{"时间": r.get("at"), "异常": r.get("anomaly_id"),
                        "动作": r.get("action"),
@@ -1136,7 +2234,7 @@ def page_health() -> None:
                       for r in rows], hide_index=True, **STRETCH)
 
     # ④ 访问审计：谁在什么时候看了哪家店。出问题要能答上来。
-    st.markdown("**④ 访问审计（最近 50 条）**")
+    _sec("访问审计", "最近 50 条")
     alog, aerr = _guard(api.get_access_log, 50)
     if aerr:
         # 店长查看访问审计属于越权，这里只是提示，不该把整页打红
@@ -1169,6 +2267,12 @@ def page_settings() -> None:
         return
     rules_data, rerr = _guard(api.get_rules, store)
 
+    _page_head("系统配置",
+               "阈值参数、门店与规则、数据上传、AI 引擎 —— 一次改完立即生效。",
+               chips=[("总部可调参" if pdata.get("can_set") else "只读 · 可申请",
+                       "info" if pdata.get("can_set") else "mute"),
+                      (store, "")])
+
     t1, t2, t3, t4 = st.tabs(["① 阈值参数", "② 门店与规则", "③ 数据上传", "④ AI 引擎"])
 
     # ---- ① 阈值：总部主动调参（整页一次保存）；店长只读+申请 ----
@@ -1176,10 +2280,10 @@ def page_settings() -> None:
         can_set = bool(pdata.get("can_set"))
         if can_set:
             st.caption("这里是总部的**主动调参**面板：选门店 → 改参数 → 一次保存立即生效。"
-                       "店长提交的申请请到「人审表」处理。")
+                       "店长提交的申请请到「人审与审批」处理。")
         else:
             st.info("你是店长：参数只读。要调整请发起申请并写清业务理由；"
-                    "总部在人审表按申请方向自动调参。")
+                    "总部在「人审与审批」按申请方向自动调参。")
 
         # 门店选择：总部可切换；店长置灰并锁定本店
         all_stores = pdata.get("stores") or [store]
@@ -1413,7 +2517,8 @@ def _rule_answer(briefing: dict, question: str) -> str:
     parts = [
         f'这条异常是「{card.get("type") or "—"}」（{card.get("severity") or "—"}），'
         f'触发依据：{card.get("reason") or "—"}。',
-        f'规则归因：{att.get("归因") or "—"}（置信度 {att.get("置信度") or "—"}）。',
+        f'最可能的原因：{att.get("白话") or plain_cause(str(att.get("归因") or ""))}'
+        f'（系统判定「{att.get("归因") or "—"}」，把握 {att.get("置信度") or "—"}）',
     ]
     if dr.get("assignee"):
         _nm = dr.get("assign_name") or dr["assignee"]
@@ -1433,35 +2538,39 @@ def _rule_answer(briefing: dict, question: str) -> str:
 
 def page_agent() -> None:
     """Agent 工作台：唯一的分析入口，只产出依据，不做任何写操作。"""
-    st.caption("这里只做分析：问问题、查历史经验、生成判断依据。"
-               "派单、处置、复盘仍在「昨日异常」详情页完成。")
+    _page_head("Agent 工作台",
+               "这里只做分析：问问题、查历史经验、生成判断依据。派单、处置、复盘在「异常处置」完成。",
+               chips=[("只读 · 不写库", "info")])
 
-    # 门店权限：总经理可跨店分析，店长锁定本店（后端同样会校验）
+    # 门店 / 对象两个筛选放同一行：上面两个全宽下拉把内容推得太靠下
     visible_stores = who.get("stores") or [store]
-    if len(visible_stores) > 1:
-        a_store = st.selectbox("分析门店", visible_stores, key="agent_store_sel")
-    else:
-        a_store = visible_stores[0]
-        st.caption(f"分析门店：{a_store}（店长只能分析本店）")
-
-    data, err = _guard(api.get_anomalies, a_store, day, lookback)
-    if err:
-        st.error(err)
-        return
-    items = data.get("items") or []
-    if not items:
-        st.info("该经营日没有异常，暂时没有可分析的对象。")
-        return
-
-    ids = [str(it["id"]) for it in items]
-    want = (st.session_state.pop("agent_focus_in", None)
-            or st.session_state.get("agent_focus") or ids[0])
-    focus = st.selectbox(
-        "当前分析对象", ids,
-        index=ids.index(want) if want in ids else 0,
-        key="agent_focus_sel",
-        format_func=lambda i: f'{i} · {next((x.get("type") for x in items if str(x.get("id")) == i), "")}')
+    sc1, sc2 = st.columns([2, 5], gap="small")
+    with sc1:
+        if len(visible_stores) > 1:
+            a_store = st.selectbox("分析门店", visible_stores, key="agent_store_sel")
+        else:
+            a_store = visible_stores[0]
+            st.selectbox("分析门店", visible_stores, disabled=True, key="agent_store_ro")
+    with sc2:
+        data, err = _guard(api.get_anomalies, a_store, day, lookback)
+        if err:
+            st.error(err)
+            return
+        items = data.get("items") or []
+        if not items:
+            _empty("该经营日没有异常", "换个门店或经营日再看；没有异常时 Agent 没有可分析的对象。")
+            return
+        ids = [str(it["id"]) for it in items]
+        want = (st.session_state.pop("agent_focus_in", None)
+                or st.session_state.get("agent_focus") or ids[0])
+        focus = st.selectbox(
+            "当前分析对象", ids,
+            index=ids.index(want) if want in ids else 0,
+            key="agent_focus_sel",
+            format_func=lambda i: f'{i} · {next((x.get("type") for x in items if str(x.get("id")) == i), "")}')
     st.session_state["agent_focus"] = focus
+    if len(visible_stores) <= 1:
+        st.caption("店长只能分析本店，门店已锁定。")
 
     briefing, berr = _guard(api.get_agent_briefing, focus, a_store, day, lookback)
     if berr:
@@ -1470,11 +2579,13 @@ def page_agent() -> None:
 
     left, right = st.columns([1.6, 1], gap="medium")
     with left:
-        st.markdown("**和 Agent 对话**")
+        _sec("和 Agent 对话", "回答只依据本店数据与历史复盘")
         msgs = st.session_state.setdefault("agent_msgs", [])
-        for m in msgs:
-            if m.get("focus") != focus:
-                continue
+        shown_msgs = [m for m in msgs if m.get("focus") == focus]
+        if not shown_msgs:
+            _empty("还没有对话",
+                   "可以问：这条为什么判成异常？该派给谁？历史上类似情况怎么处理？")
+        for m in shown_msgs:
             with st.chat_message(m["role"]):
                 st.markdown(m["content"])
                 if m.get("refs"):
@@ -1511,7 +2622,7 @@ def page_agent() -> None:
                                  "focus": focus, "engine": engine})
 
     with right:
-        st.markdown("**本次分析依据**")
+        _sec("本次分析依据", "规则归因 + 建议主责 + 历史复盘")
         card = briefing.get("card") or {}
         st.caption(f'{focus} · {card.get("type") or "—"} · {card.get("severity") or "—"} · '
                    f'{card.get("status") or "—"}')
@@ -1523,7 +2634,9 @@ def page_agent() -> None:
             st.caption(dr.get("assign_reason") or "")
         att = briefing.get("attribution") or {}
         if att.get("归因"):
-            st.caption(f'规则归因：{att["归因"]}（置信度 {att.get("置信度") or "—"}）')
+            st.caption("最可能的原因：" + (att.get("白话")
+                                        or plain_cause(str(att["归因"]))))
+            st.caption(f'系统判定：{att["归因"]}（把握 {att.get("置信度") or "—"}）')
         if dr.get("suspected_false_positive"):
             st.warning(dr.get("ignore_reason") or "依据不足，建议复核是否误报")
         ev = briefing.get("evidence") or []

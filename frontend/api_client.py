@@ -44,12 +44,42 @@ def clear_cache() -> None:
 
 
 def _headers() -> dict:
-    """身份走请求头。切换身份时必须 st.cache_data.clear()，否则会拿到上一个人的数据。"""
+    """身份走请求头。切换身份时必须 clear_cache()，否则会拿到上一个人的数据。
+
+    AUTH_MODE=token 时后端只认 Authorization，X-User-Email 会被忽略 ——
+    保留它只是为了兼容 header 模式下的本地调试与旧脚本。
+    """
+    h: dict[str, str] = {}
     try:
+        token = st.session_state.get("token")
+        if token:
+            h["Authorization"] = f"Bearer {token}"
         email = st.session_state.get("email")
     except Exception:
         email = None
-    return {"X-User-Email": str(email or os.getenv("DEMO_EMAIL", "hq@local"))}
+    if email:
+        h["X-User-Email"] = str(email)
+    return h
+
+
+# ---------------- 登录 ----------------
+
+def get_auth_mode() -> dict:
+    """当前鉴权模式。这个接口免认证，登录页需要它决定要不要显示。"""
+    return _call("GET", "/api/auth/mode")
+
+
+def login(email: str, password: str) -> dict:
+    return _call("POST", "/api/auth/login", payload={"email": email, "password": password})
+
+
+def logout() -> dict:
+    return _call("POST", "/api/auth/logout")
+
+
+def change_password(old_password: str, new_password: str) -> dict:
+    return _call("POST", "/api/auth/change_password",
+                 payload={"old_password": old_password, "new_password": new_password})
 
 
 def _call(method: str, path: str, params: dict | None = None,
@@ -389,3 +419,22 @@ def get_feishu_preview(anomaly_id: str, store: str, day: str, lookback: int,
                        kind: str = "alert") -> dict:
     return _call("GET", f"/api/feishu/preview/{anomaly_id}",
                  params=_q(store=store, day=day, lookback=lookback, kind=kind))
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def get_feishu_status() -> dict:
+    """通道 / 长连接 / 配置是否齐全 —— 「协同」页要靠它说明"现在到底通没通"。"""
+    return _call("GET", "/api/feishu/status")
+
+
+def send_feishu_test_card(chat_id: str = "", anomaly_id: str = "",
+                          store_id: str = "", biz_date: str = "",
+                          alias: str = "") -> dict:
+    """发一张测试卡到指定群。alias 就是群名（webhook 别名）。
+
+    不绑定异常时只是链路测试，点按钮不改任何数据。
+    """
+    return _call("POST", "/api/feishu/test_card",
+                 payload={"chat_id": chat_id, "alias": alias,
+                          "anomaly_id": anomaly_id,
+                          "store_id": store_id, "biz_date": biz_date})
