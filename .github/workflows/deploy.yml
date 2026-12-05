@@ -31,6 +31,11 @@ jobs:
         env:
           # 走 env 而不是把输入直接拼进 script，避免 shell 注入
           TARGET_REF: ${{ github.event.inputs.ref }}
+          # 下面三个用于"服务器 .env 缺项时补一行"，已有值一律不覆盖：
+          # 生产配置的最终决定权仍在服务器上，CI 只在缺项时兜底。
+          AUTH_MODE_VALUE: ${{ vars.AUTH_MODE }}
+          FEISHU_WEBHOOKS_VALUE: ${{ secrets.SENTINEL_FEISHU_WEBHOOKS }}
+          PUSH_STORES_VALUE: ${{ vars.SENTINEL_PUSH_STORES }}
         with:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
@@ -38,7 +43,7 @@ jobs:
           port: ${{ secrets.DEPLOY_PORT || 22 }}
           script_stop: true          # 任何一步失败立刻中止，不继续重启
           command_timeout: 10m
-          envs: TARGET_REF
+          envs: TARGET_REF,AUTH_MODE_VALUE,FEISHU_WEBHOOKS_VALUE,PUSH_STORES_VALUE
           script: |
             set -euo pipefail
             cd "${{ secrets.DEPLOY_PATH }}"
@@ -72,6 +77,41 @@ jobs:
             if ! git diff --quiet "$BEFORE" "$AFTER" -- shared/ migrate_business.py; then
               echo "== 表结构相关文件有变化，执行迁移（幂等） =="
               .venv/bin/python migrate_business.py || echo "迁移跳过（不影响启动）"
+            fi
+
+            # 三个业务迁移脚本都幂等，每次部署都跑一遍：
+            # 以前只跑 migrate_business.py，结果"代码上了、表没上"——
+            # 登录表、R-06 规则行、channel_ref 列全靠人工记得去执行，漏一次就静默失效。
+            for m in migrate_auth.py migrate_rules_v4.py migrate_feishu_groups.py; do
+              if [ -f "$m" ]; then
+                echo "== 迁移 $m =="
+                .venv/bin/python "$m" || echo "!! $m 失败，但不阻断重启（见上方输出）"
+              fi
+            done
+
+            # ---- 服务器 .env 缺项兜底 ----
+            # 只补缺失的键，绝不覆盖已有值：生产 .env 是人手工维护的，
+            # CI 悄悄改掉一行配置，排查时会让人怀疑人生。
+            touch .env
+            ensure_env() {
+              key="$1"; val="$2"
+              if [ -z "$val" ]; then return 0; fi
+              if grep -q "^${key}=" .env; then
+                echo "保留已有配置 $key"
+                return 0
+              fi
+              printf '%s=%s\n' "$key" "$val" >> .env
+              echo "已补写 $key（原文件没有这一项）"
+            }
+            ensure_env AUTH_MODE "${AUTH_MODE_VALUE:-}"
+            ensure_env SENTINEL_FEISHU_WEBHOOKS "${FEISHU_WEBHOOKS_VALUE:-}"
+            ensure_env SENTINEL_PUSH_STORES "${PUSH_STORES_VALUE:-}"
+
+            # 配了多群路由就把单群 webhook 清空：否则它会被当成 DEFAULT 群，
+            # 未绑定门店的卡片会回落到这里，又变成"别人的数据发进我的群"。
+            if [ -n "${FEISHU_WEBHOOKS_VALUE:-}" ] && grep -q '^SENTINEL_FEISHU_WEBHOOK=.\+' .env; then
+              sed -i 's|^SENTINEL_FEISHU_WEBHOOK=.*|SENTINEL_FEISHU_WEBHOOK=|' .env
+              echo "已清空单群 webhook（改用多群路由，避免回落串群）"
             fi
 
             echo "== 重启服务 =="
