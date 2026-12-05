@@ -138,6 +138,19 @@ CSS = r"""
   .stButton>button[kind="primary"], .stFormSubmitButton>button[kind="primary"]{
     background:var(--v3-blue) !important; border-color:var(--v3-blue) !important; color:#fff !important;
   }
+  /* 新版本把按钮类型挂在 data-testid 上，kind 属性不再总是存在；
+     表单提交按钮尤其容易漏，漏了就变成一块和正文同色的白板。
+     注意选择器权重：上面 `.stFormSubmitButton>button` 是 0,1,1，
+     只写 [data-testid=...]（0,1,0）压不住它，必须带上父级类。 */
+  .stButton > button[kind="primary"],
+  .stButton > button[data-testid="stBaseButton-primary"],
+  .stFormSubmitButton > button[kind="primary"],
+  .stFormSubmitButton > button[kind="primaryFormSubmit"],
+  .stFormSubmitButton > button[data-testid="stBaseButton-primaryFormSubmit"]{
+    background:var(--v3-blue) !important; border-color:var(--v3-blue) !important;
+    color:#fff !important; }
+  .stFormSubmitButton > button[data-testid="stBaseButton-primaryFormSubmit"]:hover{
+    background:#24499f !important; border-color:#24499f !important; }
   .stButton>button[kind="primary"]:hover{
     background:#24499f !important; border-color:#24499f !important;
   }
@@ -367,29 +380,41 @@ CSS = r"""
       background: #F8FAFC !important;
   }
 
-  /* 6) 侧边栏按钮：全宽 + 品牌深蓝 + 白字 + 无边框
-     只作用于侧边栏。主区的按钮保留主/次区分 ——
-     把「取消」也刷成和「确认」一样的蓝，是能点错的那类设计缺陷。 */
+  /* 6) 侧边栏按钮：默认"安静"（白底描边），只有 primary 才是品牌蓝
+     以前整栏按钮全刷成深蓝白字，退出登录和刷新数据长得一样重，
+     真正该顺手点的「刷新」反而淹没在一排蓝块里。 */
   [data-testid="stSidebar"] .stButton > button,
   [data-testid="stSidebar"] [data-testid="stFormSubmitButton"] > button,
-  [data-testid="stSidebar"] [data-testid="stBaseButton-secondary"],
-  [data-testid="stSidebar"] [data-testid="stBaseButton-primary"] {
+  [data-testid="stSidebar"] [data-testid="stBaseButton-secondary"]{
       width: 100% !important;
-      background: #1D4ED8 !important;
-      color: #FFFFFF !important;
-      border: none !important;
+      background: #FFFFFF !important;
+      color: #374151 !important;
+      border: 1px solid var(--v3-line) !important;
       border-radius: 8px !important;
-      font-weight: 600 !important;
-      box-shadow: 0 1px 2px rgba(29,78,216,.25) !important;
+      font-weight: 500 !important;
+      box-shadow: none !important;
   }
   [data-testid="stSidebar"] .stButton > button:hover,
-  [data-testid="stSidebar"] [data-testid="stFormSubmitButton"] > button:hover {
-      background: #1E40AF !important;
+  [data-testid="stSidebar"] [data-testid="stFormSubmitButton"] > button:hover{
+      background: #F6F8FB !important;
+      border-color: #C9D2E0 !important;
+  }
+  [data-testid="stSidebar"] [data-testid="stBaseButton-primary"],
+  [data-testid="stSidebar"] .stButton > button[kind="primary"]{
+      background: #2E86DE !important;
+      color: #FFFFFF !important;
+      border: none !important;
+      font-weight: 600 !important;
+      box-shadow: 0 1px 2px rgba(46,134,222,.25) !important;
+  }
+  [data-testid="stSidebar"] [data-testid="stBaseButton-primary"]:hover{
+      background: #1F6FC4 !important;
   }
   /* 禁用态：变浅但不消失，让人知道"有这个操作、现在不能点" */
   [data-testid="stSidebar"] .stButton > button:disabled {
-      background: #CBD5E1 !important;
-      color: #F8FAFC !important;
+      background: #F1F3F6 !important;
+      color: #A6AEBB !important;
+      border-color: #E4E7EC !important;
       box-shadow: none !important;
   }
 
@@ -476,6 +501,89 @@ CSS = r"""
            padding:10px 12px; font-size:13px; color:#374151; display:flex;
            flex-wrap:wrap; gap:6px 16px; align-items:center; }
   .dt-who b{ color:var(--v3-ink); font-weight:600; }
+
+  /* ---- 时效条：状态 + 等待时长，详情页第一块 ---- */
+  .dt-stat{ background:#fff; border:1px solid var(--v3-line); border-left:3px solid #C9CED8;
+            border-radius:8px; padding:10px 14px 11px; }
+  .dt-stat.warn{ border-left-color:#E0A32E; background:#FFFCF4; }
+  .dt-stat.over{ border-left-color:#C0392B; background:#FFF7F6; }
+  .dt-stat.doing{ border-left-color:#2E86DE; }
+  .dt-stat.done{ border-left-color:#1F7A3D; }
+  .dt-stat-main{ display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+  .dt-stat-badge{ font-size:12px; font-weight:600; padding:1px 9px; border-radius:10px;
+                  border:1px solid transparent; }
+  .dt-stat-label{ font-size:12px; color:#7A8494; }
+  .dt-stat-wait{ font-size:19px; font-weight:700; letter-spacing:-.2px; color:var(--v3-ink); }
+  .dt-stat-wait.over{ color:#C0392B; }
+  .dt-stat-chip{ font-size:11px; padding:1px 7px; border-radius:4px; border:1px solid transparent; }
+  .dt-stat-chip.over{ background:#FDECEA; border-color:#F5C6C0; color:#B03A2E; }
+  .dt-stat-chip.ok{ background:#E7F6EC; border-color:#B7E1C4; color:#1F7A3D; }
+  .dt-stat-chip.idle{ background:#FFF4E5; border-color:#F3D9AE; color:#9A6A16; }
+  .dt-stat-chip.mute{ background:#F4F5F7; border-color:#DDE1E6; color:#5B6472; }
+  .dt-stat-limit{ margin-left:auto; font-size:11.5px; color:#98A2B3; }
+  .dt-stat-sub{ margin-top:5px; font-size:12.5px; color:#5B6472; line-height:1.6; }
+  .dt-stat-sub b{ color:var(--v3-ink); font-weight:600; }
+  .dt-stat-sub em{ font-style:normal; color:#98A2B3; }
+
+  /* ---- v3.5 详情页降密度：结论条 / 三栏数字 / 紧凑表 ---- */
+  .dt-sec2{ display:flex; align-items:baseline; gap:8px; margin:18px 0 8px;
+            padding-bottom:6px; border-bottom:1px solid var(--v3-line);
+            font-size:12.5px; font-weight:600; color:var(--v3-ink);
+            letter-spacing:.2px; }
+  .dt-sec2 em{ margin-left:auto; font-style:normal; font-weight:400;
+               font-size:11px; color:#98A2B3; }
+  .dt-verdict{ background:#fff; border:1px solid var(--v3-line);
+               border-left:3px solid #C9CED8; border-radius:8px;
+               padding:11px 14px 12px; }
+  .dt-verdict.high{ border-left-color:#D64545; }
+  .dt-verdict.mid { border-left-color:#E08A2E; }
+  .dt-verdict.low { border-left-color:#9AA4B2; }
+  .dt-v-main{ font-size:14px; line-height:1.55; color:var(--v3-ink); }
+  .dt-v-main b{ font-weight:600; }
+  /* 大白话是这一块的主角：字大、行松、可读性优先于紧凑 */
+  .dt-v-plain{ font-size:14.5px; line-height:1.72; font-weight:600;
+               color:var(--v3-ink); letter-spacing:.1px; }
+  /* 系统原句退成灰字：留档、可对账，但不跟人话抢注意力 */
+  .dt-v-tech{ margin-top:7px; font-size:11.5px; color:#8A93A2; line-height:1.7; }
+  .dt-v-label{ font-size:11px; color:#98A2B3; margin-right:7px; letter-spacing:.2px;
+               font-weight:400; }
+  .dt-v-chips{ display:flex; flex-wrap:wrap; gap:6px; margin-top:9px; }
+  .dt-chip{ font-size:11px; color:#5B6472; background:#F7F8FA;
+            border:1px solid var(--v3-line); border-radius:999px;
+            padding:2px 9px; line-height:1.7; white-space:nowrap; }
+  .dt-v-note{ margin-top:9px; font-size:12px; color:#5B6472; line-height:1.68;
+              border-top:1px dashed #EAECF0; padding-top:8px; }
+  .dt-kvbox{ display:flex; flex-direction:column; gap:11px; padding-top:2px; }
+  .dt-kvbox > div{ display:flex; flex-direction:column; line-height:1.3; }
+  .dt-kvbox span{ font-size:11px; color:#98A2B3; }
+  .dt-kvbox b{ font-size:15px; font-weight:600; color:var(--v3-ink); }
+  .dt-kvbox b.big{ font-size:25px; letter-spacing:-.5px; }
+  .dt-kvbox b.neg{ color:#C0392B; }
+  .dt-kvbox b.pos{ color:#1F7A3D; }
+  .dt-tbl{ width:100%; border-collapse:collapse; font-size:12.5px;
+           table-layout:fixed; }
+  .dt-tbl th{ text-align:left; font-weight:500; font-size:11px; color:#98A2B3;
+              padding:0 8px 6px; border-bottom:1px solid var(--v3-line); }
+  .dt-tbl td{ padding:7px 8px; border-bottom:1px solid #F2F4F7;
+              color:#374151; vertical-align:middle;
+              overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .dt-tbl tr:last-child td{ border-bottom:none; }
+  .dt-tbl td.num{ font-variant-numeric:tabular-nums; color:#5B6472; }
+  .dt-tbl i.lv{ font-style:normal; font-size:10.5px; color:#AEB5C1;
+                margin-left:6px; border:1px solid #EDEFF3; border-radius:4px;
+                padding:0 4px; }
+  .dt-dot{ display:inline-block; width:6px; height:6px; border-radius:50%;
+           margin-right:6px; vertical-align:1px; }
+  .dt-dot.bad{ background:#D64545; }
+  .dt-dot.good{ background:#3FA46A; }
+  .dt-dot.flat{ background:#C4CAD4; }
+  .dt-tbl .bad{ color:#B03A2E; }
+  .dt-tbl .good{ color:#1F7A3D; }
+  .dt-tbl .flat{ color:#98A2B3; }
+  .dt-cap{ font-size:11px; color:#98A2B3; margin-top:7px; line-height:1.6; }
+  .dt-rail-h{ display:flex; align-items:center; gap:8px; font-size:12.5px;
+              font-weight:600; color:var(--v3-ink); margin-bottom:9px; }
+  .dt-rail-h .v3-tag{ margin-left:auto; }
 
   /* ============================================================
      8) 折叠面板：零动画 + 固定高度内滚
@@ -586,6 +694,84 @@ CSS = r"""
   [data-testid="stTabContent"] h2,
   [data-testid="stTabContent"] h3{ margin: 0.15rem 0 0.25rem !important; }
   [data-testid="stTabContent"] [data-testid="stExpander"]{ margin-bottom: 0.2rem !important; }
+
+  /* ============================================================
+     9) 设计系统：应用顶栏 / 页面头 / KPI / 空状态
+     ------------------------------------------------------------
+     之前每个页面各写各的标题、各写各的指标卡，字号间距全靠当时手调，
+     翻页时像换了一个产品。这里统一四个组件，页面只负责填内容。
+     ============================================================ */
+  /* 应用顶栏：品牌 + 全局上下文（门店/经营日/视角），只出现一次 */
+  .app-top{ display:flex; align-items:center; gap:14px; flex-wrap:wrap;
+            padding:0 0 12px; border-bottom:1px solid var(--v3-line); margin-bottom:14px; }
+  .app-brand{ font-size:16px; font-weight:700; color:var(--v3-ink);
+              letter-spacing:-.2px; }
+  .app-meta{ margin-left:auto; display:flex; gap:8px; flex-wrap:wrap; }
+  .app-chip{ font-size:11.5px; color:#5B6472; background:#fff;
+             border:1px solid var(--v3-line); border-radius:999px;
+             padding:2px 10px; line-height:1.8; white-space:nowrap; }
+  .app-chip b{ color:var(--v3-ink); font-weight:600; }
+
+  /* 页面头：标题 + 一句话说明 + 右侧状态 chips */
+  .pg-head{ display:flex; align-items:flex-end; gap:16px; flex-wrap:wrap;
+            margin:2px 0 14px; }
+  .pg-title{ font-size:20px; font-weight:700; color:var(--v3-ink);
+             letter-spacing:-.3px; line-height:1.3; }
+  .pg-desc{ font-size:12.5px; color:#7A8494; margin-top:3px; line-height:1.6; }
+  .pg-chips{ margin-left:auto; display:flex; gap:8px; flex-wrap:wrap; }
+  .pg-chip{ font-size:11.5px; padding:2px 10px; border-radius:999px;
+            background:#F4F5F7; color:#5B6472; border:1px solid transparent;
+            white-space:nowrap; line-height:1.8; }
+  .pg-chip.ok{ background:#E7F6EC; color:#1F7A3D; }
+  .pg-chip.warn{ background:#FFF4E5; color:#9A6A16; }
+  .pg-chip.bad{ background:#FDECEA; color:#B03A2E; }
+  .pg-chip.info{ background:#EAF3FD; color:#1F5FA8; }
+
+  /* KPI 行：值在上、标签在下，等宽网格，窄屏自动折行 */
+  .pg-kpis{ display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr));
+            gap:10px; margin:0 0 12px; }
+  .pg-kpi{ background:#fff; border:1px solid var(--v3-line); border-radius:8px;
+           padding:11px 14px; }
+  .pg-kpi-v{ font-size:24px; font-weight:700; line-height:1.15; color:var(--v3-ink);
+             letter-spacing:-.4px; font-variant-numeric:tabular-nums; }
+  .pg-kpi-v.bad{ color:#C0392B; }
+  .pg-kpi-v.warn{ color:#B5711E; }
+  .pg-kpi-v.ok{ color:#1F7A3D; }
+  .pg-kpi-v.info{ color:#1F5FA8; }
+  .pg-kpi-v.mute{ color:#98A2B3; }
+  .pg-kpi-l{ font-size:12px; color:#5B6472; margin-top:2px; }
+  .pg-kpi-s{ font-size:11px; color:#98A2B3; margin-top:4px; line-height:1.5; }
+
+  /* 空状态：一句话说清"为什么空 + 下一步做什么"，不用蓝色 info 条 */
+  .pg-empty{ background:#FAFBFC; border:1px dashed #DDE1E6; border-radius:8px;
+             padding:20px 18px; text-align:center; }
+  .pg-empty-t{ font-size:13px; color:#5B6472; font-weight:600; }
+  .pg-empty-h{ font-size:12px; color:#98A2B3; margin-top:5px; line-height:1.6; }
+
+  /* 侧边栏导航：左侧竖排，选中项加一道主色条 */
+  [data-testid="stSidebar"] [role="radiogroup"]{ gap:2px; }
+  [data-testid="stSidebar"] [role="radiogroup"] label{
+      padding:5px 8px; border-radius:6px; }
+  [data-testid="stSidebar"] [role="radiogroup"] label:hover{ background:#F4F6F9; }
+  [data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked){
+      background:#EEF4FD; }
+  [data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) p{
+      color:#1F5FA8; font-weight:600; }
+  /* 导航不该有单选圆点：竖排菜单里那一列空心圈只会让人以为在做选择题。
+     圆圈是 label 里第一个内层 div，直接隐藏，保留文字与图标。 */
+  [data-testid="stSidebar"] [data-testid="stRadioOption"] > div > div:first-child{
+      display:none !important; }
+  [data-testid="stSidebar"] [data-testid="stRadioOption"] p{ font-size:13.5px; }
+  /* 分段控件选中态：新版 Streamlit 把底色刷成近黑 #1A2433，
+     但标签文字仍是灰的 —— 深底灰字几乎看不清。统一成品牌蓝 + 白字。
+     排除 role=switch，否则会把开关也涂成蓝块。 */
+  button[aria-checked="true"]:not([role="switch"]){
+      background:var(--v3-blue) !important; border-color:var(--v3-blue) !important; }
+  button[aria-checked="true"]:not([role="switch"]) *{ color:#FFFFFF !important; }
+
+  /* 侧栏分隔线：全局把 hr 压到 0.38rem 是为了 Tab 内紧凑，
+     但导航上下需要呼吸，否则第一项会顶着一条线 */
+  [data-testid="stSidebar"] [data-testid="stDivider"]{ margin: 10px 0 !important; }
 """
 
 

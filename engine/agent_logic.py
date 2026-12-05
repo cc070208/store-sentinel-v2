@@ -63,6 +63,11 @@ import numpy as np
 import stat_thresholds
 import pandas as pd
 
+try:                                          # engine/ 在 sys.path 时（FastAPI 侧）
+    from plain_cn import plain_cause
+except ImportError:                           # 以 engine.xxx 包方式导入时（前端/测试）
+    from engine.plain_cn import plain_cause
+
 BASE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)))
 DATA_DIR = os.path.join(BASE_DIR, "data")
 
@@ -119,15 +124,76 @@ METRIC_META: list[dict[str, Any]] = [
     {"key": "到店率",   "label": "真实到店率",   "unit": "pct", "source": "appointment",
      "better": "up",   "hint": "已到店 / (总预约 - 改约 - 取消)", "win": None,
      "min_sigma": 0.02},          # 2 个百分点：比这更小的波动不构成"异常"
-    {"key": "交付周期", "label": "平均交付周期", "unit": "day", "source": "delivery",
-     "better": "down", "hint": "当日交付订单的周期均值", "win": None,
+    # 成交率 = 成交数 / 到店客户数。行业基准：连锁门店进店成交 25-35%，
+    # 验配建议后购买率国内约 47%（2026 北京听力学大会 1537 名验配师调研）。
+    {"key": "成交率",   "label": "成交率",       "unit": "pct", "source": "daily_report",
+     "better": "up",   "hint": "成交数 / 到店客户数（日报口径）", "win": None,
+     "min_sigma": 0.03},          # 3pp：成交率日间波动比到店率大
+    {"key": "交付周期", "label": "平均交付天数", "unit": "day", "source": "delivery",
+     "better": "down", "hint": "当日交付订单的周期均值（交付日 − 评估日）", "win": None,
      "min_sigma": 0.5},           # 半天
-    {"key": "投诉滞留", "label": "投诉滞留时效", "unit": "day", "source": "complaint",
-     "better": "down", "hint": "处理中投诉的平均滞留天数", "win": None,
+    # 投诉率用「每百单」而不是「件数」：件数无法跨店比较，
+    # 日均 30 单的店报 3 件和日均 300 单的店报 3 件，严重程度差十倍。
+    {"key": "投诉率",   "label": "投诉率（每百单）", "unit": "rate", "source": "complaint",
+     "better": "down", "hint": "当日投诉件数 / 当日交付单数 × 100", "win": 30,
      "min_sigma": 0.5},
-    {"key": "投诉件数", "label": "当日投诉件数", "unit": "count", "source": "complaint",
-     "better": "down", "hint": "当日新增投诉工单数（低频事件，基线取 30 天）",
-     "win": 30},
+    # 处理时长含已结单（效率），滞留只统计未结单（积压）—— 两个不是一回事。
+    {"key": "投诉处理时长", "label": "投诉处理时长", "unit": "day", "source": "complaint",
+     "better": "down", "hint": "（解决日 − 投诉日）均值，未结的算到当日", "win": None,
+     "min_sigma": 0.5},
+]
+
+# ------------------------------------------------------------
+# 全景扫描指标表：每次报警都把这张表**全部**扫一遍，不按异常类型挑选
+# ------------------------------------------------------------
+# 为什么单独一张表、不复用 METRIC_META：
+#   METRIC_META 回答「什么算异常」（5 个，进报警）；
+#   这张表回答「什么能解释异常」（15 个，永远全查）。
+#   两者刻意分开，混在一起会让"证据"和"判据"共用同一份名单，
+#   于是排除法永远排不到名单之外去 —— 那正是封闭世界假设的来源。
+#
+# tier（层级）决定它能不能当「因」：
+#   输入：客户/资源/排班的起点，只能是因（预约量、缺货、改约、新人、司龄、在岗）
+#   过程：履约与处理环节，可因可果（交付周期、处理时长、滞留、等待时长）
+#   结果：经营产出，几乎只能是果（到店率、成交率、投诉率、投诉件数）
+#
+# lag（时序）用于判因果方向：滞后指标不能当先行指标的因，
+# 唯一例外是「跨周期积累」——投诉积压会滞后地影响后续几天的到店，
+# 这种跨期因果由 prompt 允许，但必须显式说明是跨期。
+SCAN_METRICS: list[dict[str, Any]] = [
+    # ---------- 结果层 ----------
+    {"key": "到店率", "unit": "pct", "better": "up", "tier": "结果", "lag": "滞后",
+     "min_sigma": 0.02, "src": "预约表"},
+    {"key": "成交率", "unit": "pct", "better": "up", "tier": "结果", "lag": "滞后",
+     "min_sigma": 0.03, "src": "日报"},
+    {"key": "投诉率", "unit": "rate", "better": "down", "tier": "结果", "lag": "滞后",
+     "min_sigma": 0.5, "src": "投诉×交付"},
+    {"key": "投诉件数", "unit": "count", "better": "down", "tier": "结果", "lag": "滞后",
+     "min_sigma": 0.0, "src": "投诉表"},
+    # ---------- 过程层 ----------
+    {"key": "交付周期", "unit": "day", "better": "down", "tier": "过程", "lag": "同步",
+     "min_sigma": 0.5, "src": "交付表"},
+    {"key": "投诉处理时长", "unit": "day", "better": "down", "tier": "过程", "lag": "同步",
+     "min_sigma": 0.5, "src": "投诉表"},
+    {"key": "投诉滞留", "unit": "day", "better": "down", "tier": "过程", "lag": "同步",
+     "min_sigma": 0.5, "src": "投诉表"},
+    {"key": "等待时长", "unit": "min", "better": "down", "tier": "过程", "lag": "同步",
+     "min_sigma": 3.0, "src": "日报"},   # 3 分钟：日均等待的日间波动地板，防止 40+σ
+    # ---------- 输入层 ----------
+    {"key": "缺货型号数", "unit": "count", "better": "down", "tier": "输入", "lag": "先行",
+     "min_sigma": 0.0, "src": "日报"},
+    {"key": "改约率", "unit": "pct", "better": "down", "tier": "输入", "lag": "先行",
+     "min_sigma": 0.01, "src": "预约表"},
+    {"key": "改约数", "unit": "count", "better": "down", "tier": "输入", "lag": "先行",
+     "min_sigma": 0.0, "src": "预约表"},
+    {"key": "预约量", "unit": "count", "better": "up", "tier": "输入", "lag": "先行",
+     "min_sigma": 0.0, "src": "预约表"},
+    {"key": "新人占比", "unit": "pct", "better": "down", "tier": "输入", "lag": "先行",
+     "min_sigma": 0.05, "src": "排班表"},
+    {"key": "平均司龄", "unit": "month", "better": "up", "tier": "输入", "lag": "先行",
+     "min_sigma": 0.5, "src": "排班表"},
+    {"key": "在岗人数", "unit": "count", "better": "up", "tier": "输入", "lag": "先行",
+     "min_sigma": 0.0, "src": "排班表"},
 ]
 
 # 触发规则阈值（集中管理，方便业务侧调参）
@@ -137,8 +203,43 @@ RULE_ARRIVAL_DROP_RATIO = stat_thresholds.ARRIVAL_HARD_FLOOR   # 地板，非主
 RULE_CYCLE_EXTRA_DAYS = stat_thresholds.CYCLE_HARD_FLOOR       # 地板，非主判据
 
 # 规则 3 是 SLA，保持绝对值（理由见规则实现处的注释）
-RULE_COMPLAINT_AGING_DAYS = 2      # 滞留投诉天数 > 2 天 → 投诉滞留
-RULE_COMPLAINT_AGING_MIN_COUNT = 2 # 且滞留单数 ≥ 2（1 单就报属于噪音）
+RULE_COMPLAINT_AGING_DAYS = 2      # 单张投诉滞留 > 2 天 → 该单已卡住
+RULE_COMPLAINT_AGING_MIN_COUNT = 2 # 且未结单数 ≥ 2（1 单就报属于噪音）
+RULE_COMPLAINT_DURATION_DAYS = 3   # 平均处理时长 > 3 天 → 整体效率不达 SLA
+
+# 规则 5 成交率。行业基准：连锁门店进店成交 25-35%
+# （验配建议后购买率国内约 47%，2026 北京听力学大会 1537 名验配师调研）
+DEAL_RATE_HARD_FLOOR = 0.30        # 绝对值跌破 30% → 无论 z 多少都报（行业下沿）
+DEAL_RATE_DROP_RATIO = 0.70        # 或跌破自身基线 70%
+
+# 规则 6：持续下滑（缓慢趋势）。
+#
+# 为什么需要这条：规则 1~5 都是「当日 vs 基线」，前提是某一天先越界。
+# 每天只跌 0.3σ、连跌 10 天、累计从 62% 掉到 51% 的走势，
+# 没有一天越过 3σ 报警线 —— 单点规则永远抓不到，但业务上已经在滑坡。
+#
+# 为什么不用线性回归/EWMA：
+#   14 个经营日拟合斜率，标准误大到结论没有意义；EWMA 在样本这么短时
+#   对前几个值的权重过于敏感，实测会把正常波动判成漂移。
+#   「N 天里跌了几天 + 累计跌了多少」是店长自己能复核的陈述，
+#   也是 SPC 里 Nelson 规则的原始写法，不需要额外统计学解释。
+#
+# 三元组：(窗口天数, 最少下降天数, 最小累计跌幅, 当前 z 至少低于基线几 σ)
+# 「60% 的日子在跌」而不是「一天不反弹」：日间本来就有噪声，
+# 要求严格连跌会把真实的缓跌全过滤掉（实测 10 天里允许 2 天反弹才抓得住）。
+TREND_WINDOWS: tuple[tuple[int, int, float, float], ...] = (
+    (10, 6, 0.08, 1.5),     # 长期：10 天里 ≥6 天跌、累计跌 ≥8%、已低于下跌前 1.5σ
+    (5, 4, 0.05, 1.2),      # 短期：5 天里 ≥4 天跌、累计跌 ≥5%、已低于下跌前 1.2σ
+)
+# 适用指标 + 恶化方向（up = 下跌为坏，down = 上涨为坏）。
+#   到店率、成交率：业务核心，缓慢下跌是客流失血；
+#   交付周期：缓慢变慢（10 天 → 11.7 天）撞不到 R-02 的 +5 天地板，正是趋势要补的盲区；
+#   投诉率不纳入 —— 它是 30 天滚动窗口，本身已平滑，再套趋势没有信息量；
+#   投诉处理时长不纳入 —— 未结单按当日计入，一条卡住的投诉会让它每天 +1 天单调上升，
+#   趋势判据天天成立。要看积压就看「投诉滞留（未结单数）」，不是这个均值。
+TREND_METRICS: tuple[tuple[str, str], ...] = (
+    ("到店率", "up"), ("成交率", "up"), ("交付周期", "down"),
+)
 
 # 规则 4 的旧双阈值已废弃，改 Poisson 上尾概率（见 stat_thresholds）
 RULE_SURGE_PCT = 300               # 已废弃，保留防止外部脚本引用报错
@@ -148,14 +249,37 @@ RULE_SURGE_ABS = 3                 # 已废弃
 # 落库（fact_anomaly）和"按规则统计准确率"都依赖这三个映射，
 # 写在算法层是为了让所有调用方拿到同一份口径，不用各自猜。
 _TYPE_RULE = {"到店异常": "R-01", "交付超时": "R-02",
-              "投诉滞留": "R-03", "投诉激增": "R-04"}
+              "投诉滞留": "R-03", "投诉激增": "R-04", "成交下滑": "R-05",
+              "持续下滑": "R-06"}
 _TYPE_METRIC = {"到店异常": "到店率", "交付超时": "交付周期",
-                "投诉滞留": "投诉滞留", "投诉激增": "投诉件数"}
+                "投诉滞留": "投诉处理时长", "投诉激增": "投诉率",
+                "成交下滑": "成交率", "持续下滑": ""}
 _TYPE_VALUE_KEYS = {
     "到店异常": ("到店率", "基线"),
     "交付超时": ("交付周期", "基线"),
-    "投诉滞留": ("平均滞留天数", None),
+    "投诉滞留": ("平均处理时长", None),
     "投诉激增": ("当日投诉件数", "基线日均"),
+    "成交下滑": ("成交率", "基线"),
+    # 持续下滑的指标不固定（到店率或成交率），由 _add 显式传入覆盖
+    "持续下滑": ("当日", "基线"),
+}
+
+# 报警指标及其「同族指标」——全景扫描时排除，不当独立证据。
+#
+# 原因：同族指标与报警指标共振是**同一件事的两个视角**，不是两条证据。
+#   投诉滞留报警时，若「投诉处理时长」也恶化，那是同一次积压的两面；
+#   把它算成"第二条支线也印证了"，会让排除法的置信度虚高。
+#   同理，投诉激增报警时「投诉率」必然跟着动 —— 那不是新证据。
+# 排除掉它们不影响"全查"：其余 13~14 列仍然一列不落地扫。
+_TYPE_SELF_FAMILY: dict[str, set[str]] = {
+    "到店异常": {"到店率"},
+    "交付超时": {"交付周期"},
+    "投诉滞留": {"投诉滞留", "投诉处理时长"},
+    "投诉激增": {"投诉率", "投诉件数"},
+    "成交下滑": {"成交率"},
+    # 持续下滑命中的是哪个指标不固定，排除任何一列都可能把真正的证据遮掉；
+    # 宁可多扫一列，让模型自己按「报警指标名」判断哪条是同族共振。
+    "持续下滑": set(),
 }
 
 # 无效预约状态：这些状态不计入到店率分母
@@ -171,16 +295,68 @@ NEW_STAFF_RATIO_JUMP = 0.15        # 且较基线高 ≥ 15pp
 NEW_STAFF_TENURE_DROP = 6          # 或平均司龄较基线低 ≥ 6 个月
 
 # 各异常类型的候选归因集合（约束 LLM 收敛，避免它自由发挥）
+#
+# ⚠️ 这里**不是**封闭到本类型：每组末尾的「跨域传导」项，正是全查才可能发现的链
+#    （投诉积压 → 客户流失 → 到店率跌）。
+#    按类型完全封闭枚举会形成自洽的封闭世界假设 ——
+#    支线只有 4 条、候选也恰好是这 4 条，永远排不到第 5 种原因。
+#    所以每组都留了跨域出口，校验用 GLOBAL_CAUSES（全集）。
 CANDIDATE_CAUSES: dict[str, list[str]] = {
     "到店异常": ["触达失效（短信/未确认占比过高）", "到店体验差（等待时长过长）",
-                 "人员结构突变（新人占比过高，确认动作不到位）", "真实需求下降（非流程问题）"],
+                 "人员结构突变（新人占比过高，确认动作不到位）", "真实需求下降（非流程问题）",
+                 # ↓ 跨域：客户不到店，可能是「之前的不满意」在起滞后作用
+                 "客诉积压引发的客户流失（历史投诉未处理，复购与转介绍下降）",
+                 "交付延误引发的客户流失（等待过久导致退单或不再到店）"],
     "交付超时": ["供应链缺货", "产能不足（验配/加工排期）", "上游评估排期积压",
-                 "人员结构突变（新人作业效率低）"],
-    "投诉滞留": ["因交付延误引发的连锁客诉", "售后响应机制失效", "单一服务态度问题"],
+                 "人员结构突变（新人作业效率低）",
+                 "人员结构变化（司龄下降，熟练度不足）",
+                 "排期/改约管理失效"],
+    "投诉滞留": ["因交付延误引发的连锁客诉", "售后响应机制失效", "单一服务态度问题",
+                 "排期/改约管理失效",
+                 "人员结构突变（新人占比过高，确认动作不到位）"],
     "投诉激增": ["新人手法不熟练（人员结构突变）", "到店体验差（等待时长过长）",
                  "因交付延误引发的连锁客诉", "改约率上升（触达/排期问题）",
+                 "季节性需求波动（非流程问题）",
+                 "交付延误引发的客户流失（等待过久导致退单或不再到店）",
+                 "排期/改约管理失效",
+                 # 价格争议不是猜的：投诉表有「类型=价格争议」，
+                 # 下钻的《类型分布》能直接算出占比。之前删掉是因为没有客单价，
+                 # 但投诉类型本身就是可观测证据，不该因为缺一个字段就放弃这条。
+                 "价格/预期不匹配（客诉中价格争议占比偏高）"],
+    # 成交率下滑的候选与到店率完全不同：人来了没买，问题在转化环节。
+    # 不含「价格/预期不匹配」的**金额版**（没有客单价），但保留**客诉版**。
+    "成交下滑": ["验配师手法/专业度不足", "试听体验不佳（等待时长或设备）",
+                 "产品匹配度不足（缺货只能推替代型号）", "市场性波动（非流程问题）",
+                 "客诉积压引发的客户流失（历史投诉未处理，复购与转介绍下降）",
+                 "人员结构突变（新人占比过高，确认动作不到位）",
+                 "价格/预期不匹配（客诉中价格争议占比偏高）"],
+    # 持续下滑 = 缓慢滑坡，问题通常不在某一天的执行，而在结构：
+    # 排班/人手经验、触达节奏、供给匹配。所以候选偏向"慢性"原因，
+    # 单日突发类原因（天气、设备故障）在这里不该出现。
+    "持续下滑": ["人员结构突变（新人占比过高，确认动作不到位）",
+                 "人员结构突变（新人作业效率低）",
+                 "触达失效（短信/未确认占比过高）",
+                 "到店体验差（等待时长过长）",
+                 "供应链缺货",
+                 "产能不足（验配/加工排期）",
+                 "上游评估排期积压",
+                 "排期/改约管理失效",
+                 "验配师手法/专业度不足",
+                 "产品匹配度不足（缺货只能推替代型号）",
+                 "客诉积压引发的客户流失（历史投诉未处理，复购与转介绍下降）",
+                 "交付延误引发的客户流失（等待过久导致退单或不再到店）",
                  "季节性需求波动（非流程问题）"],
 }
+
+# 全局候选全集：所有类型的并集（去重，保留首次出现顺序）。
+# 校验（_normalize_attribution）用这一份，所以模型可以给出跨域归因；
+# 而 prompt 里同时给出「本类型主推」+「全集」，让它优先在相关项里选。
+GLOBAL_CAUSES: list[str] = []
+for _causes in CANDIDATE_CAUSES.values():
+    for _c in _causes:
+        if _c not in GLOBAL_CAUSES:
+            GLOBAL_CAUSES.append(_c)
+del _causes, _c
 
 
 # ============================================================
@@ -500,6 +676,86 @@ def calc_complaint_aging(comp: pd.DataFrame | None, store: str, day: date) -> tu
     return float(np.mean(aging)), detail
 
 
+def calc_deal_rate(report: pd.DataFrame | None, store: str, day: date) -> float:
+    """成交率 = 成交数 ÷ 到店客户数，直接取门店日报字段。
+
+    为什么不自己算：成交明细不在任何一张表里（数据只有日报的这个比率），
+    日报是唯一来源，口径已在那里固定，这里只做取值与空值保护。
+    """
+    sub = _slice(report, store, day)
+    if sub.empty or "成交率" not in sub.columns:
+        return np.nan
+    v = pd.to_numeric(sub["成交率"], errors="coerce").dropna()
+    return float(v.mean()) if len(v) else np.nan
+
+
+def calc_complaint_rate(comp, deliv, store: str, day: date, win: int = 30) -> float:
+    """每百单投诉率 = 近 30 天投诉件数 ÷ 近 30 天交付单数 × 100。
+
+    为什么用滚动 30 天而不是"当日投诉 ÷ 当日交付"：
+    投诉滞后于交付（客户用了几周才出问题），拿当日交付量当分母，
+    交付少的店会算出 233 件/百单这种荒谬值——分子来自过去，分母只看今天。
+    滚动窗口让分子分母覆盖同一批业务量，跨店才可比。
+
+    交付为 0 时返回 NaN：没有分母就没有可比口径，不能当 0 处理。
+    """
+    d0 = day - timedelta(days=max(win - 1, 0))
+    c_sub = _slice_range(comp, store, d0, day)
+    d_sub = _slice_range(deliv, store, d0, day, date_col="交付日期")
+    denom = int(len(d_sub)) if (d_sub is not None and not d_sub.empty) else 0
+    if not denom:
+        return np.nan
+    return float(len(c_sub)) / denom * 100.0
+
+
+def calc_complaint_duration(comp, store: str, day: date, win: int = 30) -> tuple[float, pd.DataFrame]:
+    """投诉处理时长 = 解决日 − 投诉日；未结的算到当日。只看近 30 天内的投诉。
+
+    与「滞留天数」的区别：
+      滞留：只统计状态为「处理中」的单，衡量**积压**
+      处理时长：含已结单，衡量**效率**；未结单按当日计，不会被排除
+    只算已结单的话，最严重的未结单反而被丢掉，均值会好看得失真。
+
+    为什么要限定 30 天窗口：库里可能有几个月前的历史欠账（结转时统一补了解决日期），
+    把它们的处理时长算进来，均值会被拖到 20+ 天，当天的异常完全被淹没（实测 S01 25 天、
+    S03 28 天，全部失真）。处理时长要回答的是「最近处理得快不快」，
+    历史欠账有多重是另一个问题 —— 那个看未结单数。
+    """
+    if comp is None or comp.empty:
+        return np.nan, pd.DataFrame()
+    d0 = day - timedelta(days=max(win - 1, 0))
+    sub = comp[(comp["门店编号"].astype(str).str.strip() == str(store))
+               & (comp["日期"] >= pd.Timestamp(d0))
+               & (comp["日期"] <= pd.Timestamp(day))].copy()
+    if sub.empty:
+        return np.nan, sub
+
+    ts = pd.Timestamp(day)
+    created = pd.to_datetime(sub["日期"], errors="coerce")
+    if "解决日期" in sub.columns:
+        resolved = pd.to_datetime(sub["解决日期"], errors="coerce")
+        resolved = resolved.where(resolved <= ts)      # 未来的解决日按未结处理
+    else:
+        resolved = pd.Series(pd.NaT, index=sub.index, dtype="datetime64[ns]")
+
+    # 三种情况分别取值，不能只看日期：
+    #   ① 有解决日期        → 解决日 − 投诉日（最准）
+    #   ② 状态=已解决但无日期 → 用表里的「处理天数」静态值
+    #      （真实数据里大量历史投诉是这种情况，实测 141 条；若按未结算到当日，
+    #       S09 这种健康店也会被算成 5.3 天，凭空报警）
+    #   ③ 状态=处理中       → 算到当日，体现"还在拖"
+    given = (pd.to_numeric(sub["处理天数"], errors="coerce")
+             if "处理天数" in sub.columns else pd.Series(np.nan, index=sub.index))
+    closed = (sub["状态"].astype(str).isin(["已解决", "已关闭", "关闭"])
+              if "状态" in sub.columns else pd.Series(False, index=sub.index))
+
+    from_date = (resolved - created).dt.days
+    dur = from_date.where(from_date.notna(), given.where(closed))
+    dur = dur.where(dur.notna(), (ts - created).dt.days).clip(lower=0)
+    sub["处理时长"] = dur.round(0).astype("Int64")
+    return float(dur.mean()), sub
+
+
 def build_daily_metrics(tables: dict[str, pd.DataFrame], store: str, start: date, end: date) -> pd.DataFrame:
     """
     逐日计算该门店三大指标，返回以日期为索引的 DataFrame。
@@ -511,15 +767,22 @@ def build_daily_metrics(tables: dict[str, pd.DataFrame], store: str, start: date
     records: list[dict[str, Any]] = []
 
     report = tables.get("daily_report")
+    comp = tables.get("complaint")
+    deliv = tables.get("delivery")
     for ts in dates:
         d = ts.date()
-        aging_mean, _ = calc_complaint_aging(tables.get("complaint"), store, d)
+        aging_mean, _ = calc_complaint_aging(comp, store, d)
+        duration_mean, _ = calc_complaint_duration(comp, store, d)
         new_ratio, avg_tenure, headcount = calc_staff_stats(tables.get("staff_roster"), store, d)
         records.append({
             "到店率": calc_arrival_rate(tables.get("appointment"), store, d),
-            "交付周期": calc_avg_cycle(tables.get("delivery"), store, d),
+            "成交率": calc_deal_rate(report, store, d),
+            "交付周期": calc_avg_cycle(deliv, store, d),
+            "投诉率": calc_complaint_rate(comp, deliv, store, d),
+            "投诉处理时长": duration_mean,
+            # 下面两列不直接上看板：滞留用于诊断「积压」，件数是 Poisson 检测的输入
             "投诉滞留": aging_mean,
-            "投诉件数": calc_complaint_count(tables.get("complaint"), store, d),
+            "投诉件数": calc_complaint_count(comp, store, d),
             # 下面这些是「交叉验证支线」，不直接上看板，但和主指标共用同一套
             # 日粒度口径 —— 这样交叉排查时两边算的是同一件事，不会互相打架
             "等待时长": _daily_wait(report, store, d),
@@ -792,8 +1055,102 @@ def compute_metrics(
 
 
 # ============================================================
-# 5. 异常触发判定（PRD 第 3 节的三条规则）
+# 5. 异常触发判定（PRD 第 3 节的规则）
 # ============================================================
+
+def trend_stats(hist: pd.DataFrame | None, key: str, day: date | str | None = None,
+                window: int = 5, better: str = "up",
+                min_sigma: float = 0.0) -> dict[str, Any]:
+    """近 N 个经营日的走势统计，供 R-06「持续下滑」与全景扫描共用。
+
+    只用**有数据的经营日**（`dropna` 后取尾部 N 行）：
+    缺失日若按 0 计入，一次闭店就会把趋势算成暴跌；跳过缺失日，
+    "5 天里跌 4 天"说的就是真实有数据的 5 天，口径与店长看到的表一致。
+
+    better="up"  看下跌（到店率、成交率）；
+    better="down" 看上涨（交付周期、投诉处理时长一类的反向恶化）。
+
+    返回
+    ----
+    {"可用","窗口","有效天数","恶化天数","累计变化","起点","终点",
+     "起点值","终点值","前期中位数","距前期σ","逐日":[{date,value}]}
+
+    「前期中位数 / 距前期σ」是这条规则的关键：窗口内均匀下跌时，
+    滑动基线（7 天中位数）会跟着往下走，当日 z 可能只有 -0.5σ，
+    看起来"今天很正常"。拿窗口之前那一段当参照，才能量出"已经跌了多少"。
+    """
+    empty = {"可用": False, "窗口": window, "有效天数": 0, "恶化天数": 0,
+             "累计变化": None, "起点": None, "终点": None,
+             "起点值": None, "终点值": None,
+             "前期中位数": None, "距前期σ": None, "逐日": []}
+    if hist is None or key not in getattr(hist, "columns", []):
+        return {**empty, "原因": "无历史序列"}
+
+    ser = hist[key].dropna()
+    if day is not None:
+        ser = ser[ser.index <= pd.Timestamp(day)]
+    if len(ser) < window:
+        return {**empty, "有效天数": int(len(ser)),
+                "原因": f"有效经营日只有 {len(ser)} 天，不足 {window} 天窗口"}
+    ser = ser.tail(window)
+
+    vals = [float(x) for x in ser.tolist()]
+    diffs = [vals[i] - vals[i - 1] for i in range(1, len(vals))]
+    worse = sum(1 for x in diffs if (x < 0 if better == "up" else x > 0))
+
+    # 累计变化始终按"恶化方向"取正数：up 指标跌 8% 记 -0.08，down 指标涨 8% 记 +0.08
+    if vals[0] == 0:
+        cum = None
+    elif better == "up":
+        cum = vals[-1] / vals[0] - 1
+    else:
+        cum = vals[-1] / vals[0] - 1
+
+    # 窗口之前的若干天当"下跌前"的参照。至少要 5 天，否则中位数不可信。
+    prior = hist[key].dropna()
+    prior = prior[prior.index < ser.index[0]]
+    center0, z_prior = None, None
+    if len(prior) >= 5:
+        _bl0 = stat_thresholds.robust_baseline(
+            [float(x) for x in prior.tolist()], min_sigma=min_sigma)
+        if pd.notna(_bl0["center"]):
+            center0 = float(_bl0["center"])
+            _z = stat_thresholds.z_score(vals[-1], _bl0)
+            z_prior = None if pd.isna(_z) else float(_z)
+
+    return {
+        "可用": True,
+        "窗口": window,
+        "有效天数": len(vals),
+        "恶化天数": int(worse),
+        "累计变化": None if cum is None else float(cum),
+        "起点": str(pd.Timestamp(ser.index[0]).date()),
+        "终点": str(pd.Timestamp(ser.index[-1]).date()),
+        "起点值": vals[0],
+        "终点值": vals[-1],
+        "前期中位数": None if center0 is None else round(center0, 4),
+        "距前期σ": None if z_prior is None else round(z_prior, 1),
+        "逐日": [{"日期": str(pd.Timestamp(i).date()), "值": round(v, 4)}
+                 for i, v in zip(ser.index, vals)],
+    }
+
+
+def trend_label(t: dict[str, Any], better: str = "up",
+                min_days: int = 3) -> str | None:
+    """把趋势统计压成一句 8 字以内的标签，给全景扫描表和 AI 用。
+
+    不是所有列都值得提：只提"恶化方向 + 至少 3 天连续"的，
+    否则 15 行里会有十几行带趋势，等于没说。
+    """
+    if not t.get("可用") or t.get("累计变化") is None:
+        return None
+    days, cum = int(t["恶化天数"]), float(t["累计变化"]) * 100
+    worse = cum < 0 if better == "up" else cum > 0
+    if not worse or days < min_days:
+        return None
+    word = "走低" if better == "up" else "走高"
+    return f"{days}/{t['有效天数']} 天{word} {cum:+.0f}%"
+
 
 def market_arrival_drop(tables: dict[str, pd.DataFrame], day: date,
                         lookback: int = 7) -> dict[str, Any]:
@@ -835,6 +1192,52 @@ def market_arrival_drop(tables: dict[str, pd.DataFrame], day: date,
         z = stat_thresholds.z_score(calc_arrival_rate(appt, st, day), b)
         # 用 2σ 而不是 3σ：这里判断的是"是否同向偏移"，不是"是否该报警"
         if pd.notna(z) and z <= -stat_thresholds.Z_WATCH:
+            breached += 1
+
+    total = len(stores)
+    return {"stores": total, "breached": breached,
+            "ratio": (breached / total) if total else 0.0}
+
+
+def market_metric_shift(tables: dict[str, pd.DataFrame], day: date, key: str,
+                        better: str = "up", lookback: int = 7) -> dict[str, Any]:
+    """同一天有多少家店的**同一个指标**同步恶化（2σ 同向）。
+
+    用途与 market_arrival_drop 相同：识别"全城一起变"的外部因素。
+    为什么参数化而不是再写三份：交付周期变慢和到店率下跌的判定完全一样，
+    只是取值函数和数据表不同；重复实现迟早口径分叉。
+
+    better="up"   统计跌破 2σ 的店（到店率、成交率）
+    better="down" 统计涨破 2σ 的店（交付周期）
+    """
+    spec = {
+        "到店率": (calc_arrival_rate, "appointment", 0.03),
+        "成交率": (calc_deal_rate, "daily_report", 0.03),
+        "交付周期": (calc_avg_cycle, "delivery", 0.5),
+    }.get(key)
+    if spec is None:
+        return {"stores": 0, "breached": 0, "ratio": 0.0}
+    fn, src, sigma = spec
+
+    df = tables.get(src)
+    if df is None or getattr(df, "empty", True) or "门店编号" not in getattr(df, "columns", []):
+        return {"stores": 0, "breached": 0, "ratio": 0.0}
+    try:
+        stores = sorted({str(x) for x in df["门店编号"].dropna().unique()})
+    except Exception:
+        return {"stores": 0, "breached": 0, "ratio": 0.0}
+
+    breached = 0
+    for st in stores:
+        hist = [fn(df, st, day - timedelta(days=i)) for i in range(1, lookback + 1)]
+        hist = [float(v) for v in hist if pd.notna(v)]
+        if len(hist) < 3:
+            continue
+        b = stat_thresholds.robust_baseline(hist, min_n=3, min_sigma=sigma)
+        z = stat_thresholds.z_score(fn(df, st, day), b)
+        if pd.isna(z):
+            continue
+        if (z <= -stat_thresholds.Z_WATCH) if better == "up" else (z >= stat_thresholds.Z_WATCH):
             breached += 1
 
     total = len(stores)
@@ -921,10 +1324,15 @@ def detect_anomalies(
     anomalies: list[dict[str, Any]] = []
     seq = 0
 
-    def _add(atype: str, severity: str, reason: str, detail: dict[str, Any]) -> None:
+    def _add(atype: str, severity: str, reason: str, detail: dict[str, Any],
+             metric_key: str | None = None,
+             value_key: str | None = None,
+             base_key: str | None = None) -> None:
         nonlocal seq
         seq += 1
         _vk, _bk = _TYPE_VALUE_KEYS.get(atype, (None, None))
+        _vk = value_key or _vk
+        _bk = base_key or _bk
         anomalies.append({
             "异常编号": f"ANM-{pd.Timestamp(d):%Y%m%d}-{store}-{seq:02d}",
             "门店编号": store,
@@ -936,7 +1344,7 @@ def detect_anomalies(
             "状态": "待处理",
             # ↓ 落库与统计用的稳定字段：规则编号、指标键、当日值与基线
             "规则编号": _TYPE_RULE.get(atype, ""),
-            "指标键": _TYPE_METRIC.get(atype, ""),
+            "指标键": metric_key if metric_key is not None else _TYPE_METRIC.get(atype, ""),
             "当日值": detail.get(_vk) if _vk else None,
             "基线值": detail.get(_bk) if _bk else None,
         })
@@ -1062,65 +1470,197 @@ def detect_anomalies(
                  "z": float(_z2) if pd.notna(_z2) else None, "持续性": bool(_persist2)},
             )
 
-    # ---------- 规则 3：投诉滞留（SLA，保持绝对值）----------
-    # 这条**刻意不做统计化**。它衡量的不是"波动"，而是业务承诺：
-    # 承诺 48 小时内处理，超了就是超了，跟这家店平时的离散度无关。
-    # 业内共识是对 SLA / 合规类指标用绝对阈值，对波动类指标才用统计阈值。
-    # 双条件护栏：滞留单数 ≥ 2 **且** 最长滞留越线。
-    # 只有 1 单滞留（客户出差、等配件）属于日常波动，报出来只会消耗店长注意力。
-    m = md["投诉滞留"]
-    if m["available"] and pd.notna(m["value"]) and m["value"] > RULE_COMPLAINT_AGING_DAYS:
-        _, detail_df = calc_complaint_aging(tables.get("complaint"), store, d)
-        max_age = int(detail_df["滞留天数"].max()) if not detail_df.empty else 0
-        if len(detail_df) >= RULE_COMPLAINT_AGING_MIN_COUNT and max_age > RULE_COMPLAINT_AGING_DAYS:
-            # 样本量护栏：2 单只能算"苗头"，3 单以上才够定性。
-            # 阈值不变（≥2 单就报），但严重度与置信度随样本量收敛 ——
-            # 既不放过早期信号，也不把 2 单说成"重大问题"。
-            if max_age >= 5 and len(detail_df) >= 3:
-                severity = "高"
-            elif len(detail_df) >= 3:
-                severity = "中"
-            else:
-                severity = "低"
-            _add(
-                "投诉滞留",
-                severity,
-                f"滞留投诉 {len(detail_df)} 单，平均滞留 {m['value']:.1f} 天，"
-                f"超过 {RULE_COMPLAINT_AGING_DAYS} 天阈值（最长 {max_age} 天）"
-                + ("" if len(detail_df) >= 3 else "，样本量偏小（<3 单），置信度已下调"),
-                {"平均滞留天数": m["value"], "滞留单数": int(len(detail_df)), "最长滞留": max_age},
-            )
+    # ---------- 规则 3：投诉处理时长（主指标 + 未结单下钻）----------
+    # 主指标改成「处理时长」= 解决日 − 投诉日，未结的算到当日。这是需求口径，
+    # 衡量**整体效率**，含已结单。
+    # 但平均值天生会稀释异常：3 单卡了 5 天，被几十单正常结案一平均就回到 2.7 天
+    # （实测 S03 的处理时长 z 只有 +1.5σ，而它明明有 3 单卡了 5 天）。
+    # 所以保留一条下钻判据：未结单 ≥ 2 且最长滞留 > 2 天 —— 个别单卡住也报。
+    # 这不是第二个指标，是主指标的明细补充：平均看不见的，下钻看得见。
+    m = md["投诉处理时长"]
+    _, detail_df = calc_complaint_aging(tables.get("complaint"), store, d)
+    _n_stuck = int(len(detail_df))
+    _max_age = int(detail_df["滞留天数"].max()) if _n_stuck else 0
+    _dur3 = m.get("value")
+    _z3 = m.get("z")
+    _sla3 = pd.notna(_dur3) and float(_dur3) > RULE_COMPLAINT_DURATION_DAYS
+    _stuck3 = _n_stuck >= RULE_COMPLAINT_AGING_MIN_COUNT and _max_age > RULE_COMPLAINT_AGING_DAYS
+    _z_bad3 = pd.notna(_z3) and float(_z3) >= _P["z_warn"]
+    if (m.get("available") or pd.notna(_dur3)) and (_sla3 or _stuck3 or _z_bad3):
+        if ((_max_age >= 5 and _n_stuck >= 3)
+                or (pd.notna(_dur3) and float(_dur3) > RULE_COMPLAINT_DURATION_DAYS * 2)):
+            severity = "高"
+        elif _n_stuck >= 3 or _sla3:
+            severity = "中"
+        else:
+            severity = "低"
+        _p3 = []
+        if pd.notna(_dur3):
+            _p3.append(f"平均处理时长 {float(_dur3):.1f} 天"
+                       f"（SLA {RULE_COMPLAINT_DURATION_DAYS} 天）")
+        if _n_stuck:
+            _p3.append(f"未结 {_n_stuck} 单、最长 {_max_age} 天")
+        if pd.notna(_z3):
+            _p3.append(f"偏离 {float(_z3):+.1f}σ")
+        _add(
+            "投诉滞留",
+            severity,
+            "，".join(_p3) + "；未结单按当日计入处理时长，逾期会继续抬高均值",
+            {"平均处理时长": float(_dur3) if pd.notna(_dur3) else None,
+             "滞留单数": _n_stuck, "最长滞留": _max_age,
+             "z": float(_z3) if pd.notna(_z3) else None},
+        )
 
-    # ---------- 规则 4：投诉激增（Poisson 上尾概率）----------
-    # 为什么不再用「偏离 +300% 且 +3 件」：
-    #   基线 0.23 件/天时，今天 2 件是 +770%，今天 5 件是 +2043%——
-    #   百分比把「2 件」和「5 件」说成同一类事，但前者在 Poisson(0.23) 下
-    #   P(X≥2)≈2.3%（并不罕见），后者 P(X≥5)≈0.2%（真罕见）。
-    #   Poisson 上尾概率直接回答"今天这么多件到底罕不罕见"，
-    #   这是 Six Sigma 和零售补货预警（Artefact）的标准做法。
-    m = md["投诉件数"]
-    if m["available"] and pd.notna(m["baseline"]):
-        _k4 = int(m["value"])
-        _lam4 = float(m["baseline"])
+    # ---------- 规则 4：投诉率激增（Poisson 上尾概率）----------
+    # 看板指标是「每百单投诉率」（滚动 30 天），但检测用**当日件数**：
+    # 30 天滚动率对突发不敏感 —— 6 件投诉摊进 30 天窗口只剩 +2.7σ，抓不住
+    # （实测 S07 的 6 件投诉在率口径下检不出）。所以展示用率、检测用数，文案里同时给出。
+    # 为什么不用「偏离 +300% 且 +3 件」：基线 0.23 件/天时，2 件是 +770%，
+    # 5 件是 +2043%，百分比把两件不同严重程度的事说成同一类；
+    # Poisson 上尾概率直接回答"今天这么多件到底罕不罕见"（Six Sigma 标准做法）。
+    _k4 = int(_num(calc_complaint_count(tables.get("complaint"), store, d), 0))
+    _lam4 = _metric_dev(snapshot.get("history"), "投诉件数", d, 30)[1]
+    _rate4 = md["投诉率"].get("value")
+    if pd.notna(_lam4) and float(_lam4) > 0:
+        _lam4 = float(_lam4)
         _alpha4 = stat_thresholds.alpha_bonferroni(4, _P["count_alpha"])
         _p4 = stat_thresholds.poisson_sf(_k4, _lam4)
-        if (_k4 >= stat_thresholds.COUNT_MIN_ABS
-                and m.get("baseline_reliable")
-                and _p4 < _alpha4):
+        if _k4 >= stat_thresholds.COUNT_MIN_ABS and _p4 < _alpha4:
             severity = "高" if _p4 < _alpha4 / 10 else "中"
             inc4 = _k4 - _lam4
             # 极小概率用 4 位小数：0.0093% 若按 2 位会显示成 "0.00%"，看着像不可能事件
             _p_txt = f"{_p4:.4%}" if _p4 < 1e-4 else f"{_p4:.2%}"
+            _rate_txt = f"（近 30 天每百单 {float(_rate4):.1f} 件）" if pd.notna(_rate4) else ""
             _add(
                 "投诉激增",
                 severity,
-                f"当日投诉 {_k4} 件，{_tag_count} {_lam4:.2f} 件；"
+                f"当日投诉 {_k4} 件{_rate_txt}，{_tag_count} {_lam4:.2f} 件；"
                 f"在 Poisson(λ={_lam4:.2f}) 下 P(X≥{_k4})={_p_txt}，"
-                f"低于 {_alpha4:.2%} 报警线（已按 4 个指标 Bonferroni 校正）",
-                {"当日投诉件数": _k4, "基线日均": _lam4,
+                f"低于 {_alpha4:.2%} 报警线（已按 Bonferroni 校正）",
+                {"当日投诉件数": _k4, "基线日均": _lam4, "每百单投诉率": _rate4,
                  "上尾概率": _p4, "校正后alpha": _alpha4,
                  "绝对增量": round(inc4, 2)},
             )
+
+    # ---------- 规则 5：成交率下滑 ----------
+    # 到店率回答"客户来没来"，成交率回答"来了买不买"—— 后者离钱更近。
+    # 行业基准：连锁门店进店成交 25-35%，验配建议后购买率国内约 47%。
+    # 三条任一成立就报：相对自己跌得狠 / 跌破行业下沿 / 统计上显著。
+    m = md["成交率"]
+    if m.get("available") and pd.notna(m.get("value")):
+        _v5 = float(m["value"])
+        _b5 = m.get("baseline")
+        _z5 = m.get("z")
+        _ratio5 = (_v5 / float(_b5)) if (pd.notna(_b5) and float(_b5) > 0) else np.nan
+        _abs5 = _v5 < DEAL_RATE_HARD_FLOOR
+        _rel5 = bool(pd.notna(_ratio5) and float(_ratio5) < DEAL_RATE_DROP_RATIO)
+        _z_bad5 = bool(pd.notna(_z5) and float(_z5) <= -_P["z_warn"])
+        if _abs5 or _rel5 or _z_bad5:
+            if _abs5 or (pd.notna(_z5) and float(_z5) <= -_P["z_critical"]):
+                severity = "高"
+            else:
+                severity = "中"
+            _p5 = [f"成交率 {_v5:.1%}"]
+            if pd.notna(_b5):
+                _p5.append(f"{_tag_metric}中位数 {float(_b5):.1%}")
+            if pd.notna(_z5):
+                _p5.append(f"偏离 {float(_z5):+.1f}σ")
+            if _abs5:
+                _p5.append(f"已低于行业下沿 {DEAL_RATE_HARD_FLOOR:.0%}")
+            _add(
+                "成交下滑",
+                severity,
+                "，".join(_p5) + "；客户来了但没成交，问题在转化环节，不在客流",
+                {"成交率": _v5,
+                 "基线": float(_b5) if pd.notna(_b5) else None,
+                 "z": float(_z5) if pd.notna(_z5) else None},
+            )
+
+    # ---------- 规则 6：持续下滑（缓慢趋势）----------
+    # 与单点规则互补：R-01/R-05 报「今天跌穿了」，这里报「连着跌了十天」。
+    # 同指标同日已经被单点规则报过的不再重复 —— 一次下跌不该在列表里出现两条。
+    # 严重度封顶「中」：它的处置动作不是当天补救，而是查结构性原因；
+    # 标成「高」会逼着店长今天做点什么都算完成，反而掩盖真问题。
+    _reported = {str(a.get("指标键") or "") for a in anomalies}
+    for _key6, _better6 in TREND_METRICS:
+        if _key6 in _reported:
+            continue
+        m = md.get(_key6) or {}
+        if not m.get("available") or pd.isna(m.get("value")):
+            continue
+        # 判据不用「当日 z」：缓跌时 7 日基线跟着下移，当日 z 可能只有 -0.5σ，
+        # 那正是"每天都正常"的表现。改用「距下跌前那一段的 σ」。
+        _sig6 = next((float(x.get("min_sigma") or 0.0) for x in METRIC_META
+                      if x["key"] == _key6), 0.0)
+        _z6 = m.get("z")
+        _hit: dict[str, Any] | None = None
+        for _win, _min_days, _min_cum, _z_floor in TREND_WINDOWS:
+            _t = trend_stats(snapshot.get("history"), _key6, d,
+                             window=_win, better=_better6, min_sigma=_sig6)
+            if not _t.get("可用") or _t.get("累计变化") is None:
+                continue
+            _cum6 = float(_t["累计变化"])
+            _zp6 = _t.get("距前期σ")
+            # 累计变化按比率算，所以 down 指标的"变坏"是正数
+            _ok_cum = (_cum6 <= -_min_cum) if _better6 == "up" else (_cum6 >= _min_cum)
+            _ok_z = (_zp6 is not None
+                     and ((float(_zp6) <= -_z_floor) if _better6 == "up"
+                          else (float(_zp6) >= _z_floor)))
+            if int(_t["恶化天数"]) < _min_days or not _ok_cum or not _ok_z:
+                continue
+            # 只补单点规则的盲区：今天已经逼近/越过报警线的，交给 R-01/R-02/R-05，
+            # 趋势再报一遍就是同一件事说两次。方向镜像：up 看跌破，down 看涨破。
+            if pd.notna(_z6) and ((float(_z6) <= -2.0) if _better6 == "up"
+                                  else (float(_z6) >= 2.0)):
+                continue
+            _hit = _t
+            break
+        if _hit is None:
+            continue
+
+        # 全城同步恶化是外部因素，不是这家店的结构问题：降级但不吞掉，
+        # 因为"所有店都在变"本身也是需要知道的事。
+        _sev6, _sys6 = "中", ""
+        try:
+            _mk6 = market_metric_shift(tables, d, _key6, _better6, lookback)
+            if _mk6["breached"] >= 3 and _mk6["ratio"] >= 0.4:
+                _sev6 = "低"
+                _sys6 = (f"；同日 {_mk6['breached']}/{_mk6['stores']} 家门店同向"
+                         f"{'下滑' if _better6 == 'up' else '变慢'}，"
+                         "先核对外部因素（天气/节假日/供应链），再查单店结构问题")
+        except Exception:
+            pass
+
+        # 比率用百分比、天数用"天"——把 11.7 天写成 1170% 是纯粹的显示错误
+        _is_pct6 = _key6 in ("到店率", "成交率")
+        _fmt6 = ((lambda x: f"{x:.1%}") if _is_pct6
+                 else (lambda x: f"{x:.1f} 天"))
+        _word6 = "走低" if _better6 == "up" else "走高"
+        _cum_pct6 = float(_hit["累计变化"]) * 100
+        _add(
+            "持续下滑", _sev6,
+            f"{_key6}近 {_hit['有效天数']} 个经营日（{_hit['起点']} ~ {_hit['终点']}）"
+            f"有 {_hit['恶化天数']} 天{_word6}，累计 {_cum_pct6:+.1f}%"
+            f"（{_fmt6(_hit['起点值'])} → {_fmt6(_hit['终点值'])}），"
+            f"当前 {_fmt6(float(m['value']))}，较变化前基线"
+            f"（{_fmt6(_hit['前期中位数'])}）"
+            f"{'低' if _better6 == 'up' else '高'} "
+            f"{abs(float(_hit['距前期σ'])):.1f}σ；"
+            "单日变化都没有越过报警线，属缓慢恶化，处置方向是查结构性原因"
+            "（排班/流程/供给），不是当天补救"
+            + _sys6,
+            {"指标": _key6, "当日": float(m["value"]),
+             "基线": float(m["baseline"]) if pd.notna(m.get("baseline")) else None,
+             "z": float(_z6) if pd.notna(_z6) else None,
+             "方向": _better6,
+             "前期中位数": _hit["前期中位数"],
+             "距前期σ": _hit["距前期σ"],
+             "趋势窗口": int(_hit["窗口"]), "恶化天数": int(_hit["恶化天数"]),
+             "累计变化": round(float(_hit["累计变化"]), 4),
+             "起点": _hit["起点"], "终点": _hit["终点"],
+             "趋势序列": _hit["逐日"]},
+            metric_key=_key6, value_key="当日", base_key="基线",
+        )
 
     return anomalies, snapshot
 
@@ -1148,6 +1688,8 @@ ASSIGN_ROLE_PREF: dict[str, list[str]] = {
     "交付超时": ["验配师", "店长", "听力师"],   # 产能/缺货 → 验配师主责
     "投诉滞留": ["客服", "店长", "验配师"],     # 客诉时效 → 客服主责，可升店长
     "投诉激增": ["店长", "客服", "验配师"],     # 涉及面广 → 店长牵头
+    "成交下滑": ["店长", "验配师", "客服"],     # 转化问题 → 店长牵头，验配师执行
+    "持续下滑": ["店长", "验配师", "客服"],     # 结构性滑坡 → 店长牵头排查流程
 }
 
 _ASSIGN_ROLE_POINTS = (40, 25, 10)      # 首选 / 次选 / 其他
@@ -1395,12 +1937,138 @@ def _num(x: Any, default: float = 0.0) -> float:
         return default
 
 
+def _slice_deal(tables, store, day, md, avail, hist=None, bl_range=None) -> dict[str, Any]:
+    """【成交下滑】切片。
+
+    数据约束：成交只有日报一个比率，没有成交明细，无法下钻到人/型号/时段。
+    所以切片只能给「同期其他指标的侧证」，靠排除法收敛归因 ——
+    这也是候选归因里不含「价格预期」的原因：没有客单价，那条永远只能靠猜。
+    """
+    report = tables.get("daily_report")
+    deal = calc_deal_rate(report, store, day)
+    avail["门店日报（成交率）"] = "正常" if pd.notna(deal) else "缺失"
+    if pd.isna(deal):
+        return {"说明": "门店日报缺失成交率，无法分析转化环节"}
+
+    sub = _slice(report, store, day)
+    arrived = np.nan
+    if not sub.empty and "到店客户数" in sub.columns:
+        v = pd.to_numeric(sub["到店客户数"], errors="coerce").dropna()
+        arrived = float(v.mean()) if len(v) else np.nan
+
+    wait_today = _num(_daily_wait(report, store, day), np.nan)
+    wait_base = _win_mean(hist, "等待时长", day, bl_range)
+    wait_dev = ((wait_today / wait_base - 1) * 100
+                if (pd.notna(wait_today) and pd.notna(wait_base) and wait_base > 0) else np.nan)
+
+    shortage = _num(_daily_shortage(report, store, day), np.nan)
+    shortage_base = _win_mean(hist, "缺货型号数", day, bl_range)
+    staff_sig = _new_staff_signal(hist, day)
+    avail["排班记录（人员结构）"] = "正常" if staff_sig["可用"] else "缺失（人员支线降级）"
+
+    out = {
+        "成交率": round(float(deal), 3),
+        "基线成交率": (round(_num(md["成交率"]["baseline"], np.nan), 3)
+                   if pd.notna(md["成交率"]["baseline"]) else None),
+        "到店客户数": int(arrived) if pd.notna(arrived) else None,
+        "到店率": round(_num(md["到店率"]["value"], np.nan), 3) if pd.notna(md["到店率"]["value"]) else None,
+        "基线到店率": (round(_num(md["到店率"]["baseline"], np.nan), 3)
+                   if pd.notna(md["到店率"]["baseline"]) else None),
+        "当日平均等待时长_分钟": round(wait_today, 1) if pd.notna(wait_today) else None,
+        "等待时长基线_分钟": round(wait_base, 1) if pd.notna(wait_base) else None,
+        "等待时长偏离_百分比": round(wait_dev, 1) if pd.notna(wait_dev) else None,
+        "当日缺货型号数": int(shortage) if pd.notna(shortage) else None,
+        "缺货型号数7日基线": round(shortage_base, 1) if pd.notna(shortage_base) else None,
+        "人员结构": staff_sig,
+        "说明": "成交只有日报比率、无成交明细；归因依赖同期其他指标的排除法，不下钻到人",
+    }
+    out["_交叉验证"] = _cross_deal(out, hist, day, bl_range)
+    return out
+
+
+def _slice_trend(tables, store, day, md, avail, hist=None, bl_range=None,
+                 primary: str = "") -> dict[str, Any]:
+    """【持续下滑】切片。
+
+    趋势报警的难点是「没有一天是异常值」，所以切片必须先把**斜率**摊开：
+    近 10 个经营日的逐日值 + 恶化天数 + 累计变化，模型才有东西可看。
+    单日数值反而用处不大 —— 它本来就是正常的。
+
+    侧证沿用两个核心指标各自的切片（到店看触达结构，成交看等待/缺货），
+    只挑关键键，避免把两份完整切片都塞进 prompt。
+    """
+    out: dict[str, Any] = {
+        "报警指标": primary or None,
+        "趋势明细": {},
+        "说明": "持续下滑是趋势判定：单日都在正常波动内，关键在连续性与累计幅度",
+    }
+    for key, better in TREND_METRICS:
+        m = md.get(key) or {}
+        if not m.get("available") or pd.isna(m.get("value")):
+            avail[f"{key}（趋势）"] = "缺失"
+            continue
+        _sig = next((float(x.get("min_sigma") or 0) for x in METRIC_META
+                     if x["key"] == key), 0.0)
+        t10 = trend_stats(hist, key, day, window=10, better=better, min_sigma=_sig)
+        t5 = trend_stats(hist, key, day, window=5, better=better, min_sigma=_sig)
+        out["趋势明细"][key] = {
+            "方向": "下跌为坏" if better == "up" else "上涨为坏",
+            "当日": round(float(m["value"]), 3),
+            "基线": (round(float(m["baseline"]), 3)
+                     if pd.notna(m.get("baseline")) else None),
+            "偏离σ": (round(float(m["z"]), 1) if pd.notna(m.get("z")) else None),
+            "近10日逐日值": [x["值"] for x in t10.get("逐日", [])] or None,
+            "近10日区间": (f"{t10['起点']} ~ {t10['终点']}" if t10.get("可用") else None),
+            "10日恶化天数": t10.get("恶化天数") if t10.get("可用") else None,
+            "10日累计变化": (round(float(t10["累计变化"]), 3)
+                             if t10.get("累计变化") is not None else None),
+            "5日恶化天数": t5.get("恶化天数") if t5.get("可用") else None,
+            "5日累计变化": (round(float(t5["累计变化"]), 3)
+                            if t5.get("累计变化") is not None else None),
+            # 距"下跌之前"的中位数：缓跌时当日 z 接近 0，这个数才是真实落差
+            "前期中位数": t10.get("前期中位数"),
+            "距前期σ": t10.get("距前期σ"),
+        }
+
+    # 侧证：只取能解释"为什么慢慢跌"的字段，不搬整份切片
+    try:
+        a = _slice_arrival(tables, store, day, md, avail, hist, bl_range)
+        for k in ("低触达质量占比_短信及未确认", "未到店_按确认方式分布",
+                  "当日平均等待时长_分钟", "等待时长偏离_百分比", "人员结构"):
+            if k in a:
+                out.setdefault("到店侧证", {})[k] = a[k]
+    except Exception as exc:
+        avail["到店侧证"] = f"切片失败：{type(exc).__name__}"
+    try:
+        d = _slice_deal(tables, store, day, md, avail, hist, bl_range)
+        for k in ("当日平均等待时长_分钟", "当日缺货型号数", "人员结构"):
+            if k in d:
+                out.setdefault("成交侧证", {})[k] = d[k]
+    except Exception as exc:
+        avail["成交侧证"] = f"切片失败：{type(exc).__name__}"
+    try:
+        dv = _slice_delivery(tables, store, day, md, avail, hist, bl_range)
+        for k in ("当日平均交付周期_天", "交付周期7日基线_天", "延迟单数",
+                  "延迟单平均周期_天", "延迟单_按产品类型分布",
+                  "当日缺货型号数", "缺货型号数7日基线", "人员结构"):
+            if k in dv:
+                out.setdefault("交付侧证", {})[k] = dv[k]
+    except Exception as exc:
+        avail["交付侧证"] = f"切片失败：{type(exc).__name__}"
+
+    # 支线解读跟着切片走，让归因能引用「触达/等待/人员」这几条侧证
+    if isinstance(locals().get("a"), dict) and a.get("_交叉验证"):
+        out["_交叉验证"] = a["_交叉验证"]
+    return out
+
+
 def build_feature_slice(
     tables: dict[str, pd.DataFrame],
     store: str,
     day: date,
     anomaly_type: str,
     snapshot: dict[str, Any] | None = None,
+    primary: str = "",
 ) -> dict[str, Any]:
     """
     按异常类型，在 Pandas 里做聚合，产出一个「小而准」的特征 JSON。
@@ -1422,6 +2090,9 @@ def build_feature_slice(
             "门店编号": store,
             "日期": str(day),
             "异常类型": anomaly_type,
+            # 报警指标：持续下滑的命中指标不固定（到店率或成交率），
+            # 必须显式带上，否则归因会按"跌得最多的那个"去讲，讲错对象。
+            "报警指标": primary,
             # 让模型知道这次比的是哪段基线 —— 否则它会默认按「7 天」解释数据
             "基线口径": snap.get("baseline_label") or f"该店过去 {snap['lookback']} 天均值（不含当日）",
             "基线有效天数": {m["key"]: m["baseline_days"] for m in snap["metrics"]},
@@ -1437,9 +2108,40 @@ def build_feature_slice(
         payload["特征"] = _slice_delivery(tables, store, day, md, payload["_数据可用性"],
                                          snap.get("history"), snap.get("baseline_range"))
     elif anomaly_type == "投诉滞留":
-        payload["特征"] = _slice_complaint(tables, store, day, md, payload["_数据可用性"])
+        payload["特征"] = _slice_complaint(tables, store, day, md, payload["_数据可用性"],
+                                          snap.get("history"), snap.get("baseline_range"))
+    elif anomaly_type == "成交下滑":
+        payload["特征"] = _slice_deal(tables, store, day, md, payload["_数据可用性"],
+                                     snap.get("history"), snap.get("baseline_range"))
     elif anomaly_type == "投诉激增":
         payload["特征"] = _slice_complaint_surge(tables, store, day, md, payload["_数据可用性"], snap)
+    elif anomaly_type == "持续下滑":
+        payload["特征"] = _slice_trend(tables, store, day, md, payload["_数据可用性"],
+                                      snap.get("history"), snap.get("baseline_range"),
+                                      primary)
+
+    # ---- 全景扫描：不管哪类异常，都把 15 列全部扫一遍 ----
+    # 放在各类型切片之后：复用同一份 history、同一段基线区间，
+    # 保证"排查用的基线"和"判定用的基线"是同一根线。
+    # 排除的是报警指标及其同族（_TYPE_SELF_FAMILY）—— 同族共振不算独立证据。
+    if isinstance(payload["特征"], dict):
+        _exclude = set(_TYPE_SELF_FAMILY.get(anomaly_type, set()))
+        if primary:
+            _exclude.add(primary)      # 报警指标本身是现象，不该出现在"另有 N 列"里
+        _scan = scan_all_metrics(
+            snap.get("history"),
+            day,
+            exclude=_exclude,
+            bl_range=snap.get("baseline_range"),
+            lookback=int(snap.get("lookback") or 7),
+        )
+        payload["特征"]["_全景扫描"] = _scan
+        # 按信号下钻：报警指标自身 + 扫描发现恶化的列才摊开明细，
+        # 其余不动（省 token、聚焦重点）。依赖 _scan，必须放在它后面。
+        payload["特征"]["_下钻"] = drilldown_by_signals(
+            tables, store, day, _scan,
+            primary=_TYPE_METRIC.get(anomaly_type, ""),
+        )
 
     return payload
 
@@ -1475,10 +2177,208 @@ def _metric_dev(hist: pd.DataFrame | None, key: str, day: date, win: int,
     return today, base, dev
 
 
+# ------------------------------------------------------------
+# 全景扫描：15 列全查，不按异常类型挑选
+# ------------------------------------------------------------
+# 强度分级：有可信 z 时用 z，否则退回相对变化率（计数型 MAD 常为 0，z 不可信）
+SCAN_LV_SIGMA = (3.0, 2.0, 1.0)          # 显著 / 注意 / 轻微
+SCAN_LV_PCT = (100.0, 50.0, 25.0)        # 同上，单位是相对变化率 %
+
+
+def _scan_level(z, dev_pct, today=None, base=None) -> str:
+    """把偏离折成四档 + 两档'不可比'。
+
+    区分「持平」和「无可比」很重要：
+      持平 = 查了，没事，是**证据**；
+      无可比 = 没数据或基线不可信，是**缺证据**。
+    两者混为一谈，排除法的结论就会虚高。
+
+    特例：当日值 == 基线值 → 直接判持平，不看 z。
+    因为"完全没变"是确定事实，而 z 在恒定为 0 的序列上会因 MAD=0 判不可信 ——
+    那种情况下说"无可比"是错的，数据明明告诉我们它没变。
+    """
+    if (today is not None and base is not None and today == base):
+        return "持平"
+    if z is not None and not pd.isna(z):
+        az = abs(float(z))
+        for lv, thr in zip(("显著", "注意", "轻微"), SCAN_LV_SIGMA):
+            if az >= thr:
+                return lv
+        return "持平"
+    if dev_pct is not None and not pd.isna(dev_pct):
+        ad = abs(float(dev_pct))
+        for lv, thr in zip(("显著", "注意", "轻微"), SCAN_LV_PCT):
+            if ad >= thr:
+                return lv
+        return "持平"
+    return "无可比"
+
+
+def _scan_dir(today, base, better: str) -> str:
+    """按指标自身方向判恶化/改善 —— 交付周期涨是恶化，到店率涨是改善。
+
+    相等必须是「—」而不是「恶化」：
+    5.0 == 5.0 时 `today > base` 为 False，若只判 up/not-up 会把"完全没变"
+    说成最坏方向，这是符号判断最经典的坑。
+    """
+    if today is None or base is None:
+        return "—"
+    if today == base:
+        return "—"
+    if base == 0:
+        return "恶化" if (today > 0 and better == "down") else "—"
+    up = today > base
+    return "恶化" if ((up and better == "down") or (not up and better == "up")) else "改善"
+
+
+def scan_all_metrics(
+    hist: pd.DataFrame | None,
+    day: date,
+    exclude: set[str] | None = None,
+    bl_range: tuple[date, date] | None = None,
+    lookback: int = 7,
+) -> dict[str, Any]:
+    """全景扫描：SCAN_METRICS 的 15 列一次全部算完，一列不落。
+
+    与 `_cross_xxx` 的本质区别：
+      `_cross_xxx` 按异常类型只挑 4 条 —— 「看哪几条」是人事先写死的枚举；
+      这里 15 列全查 —— 排除法的力度取决于**排了多少**，而不是排了哪几条预设的。
+      只有全查，才可能发现「投诉积压 → 客户流失 → 到店率跌」这类跨域因果，
+      而按类型枚举的支线表里，永远没有这条链的位置。
+
+    参数
+    ----
+    exclude : 报警指标自身（它是现象不是原因）。仍会扫描其余 14 列。
+    bl_range: 与主判定同口径的基线区间；传了就按固定区间，不传按过去 N 天滑窗。
+
+    返回
+    ----
+    {"扫描口径","列数","逐列":[...],"显著恶化","缺失列","汇总"}
+    """
+    out: dict[str, Any] = {"扫描口径": "", "列数": 0, "逐列": [],
+                           "显著恶化": [], "缺失列": [], "已排除": [], "汇总": ""}
+    if hist is None or hist.empty:
+        out["汇总"] = "无历史序列，无法做全景扫描"
+        return out
+
+    ts = pd.Timestamp(day)
+    if ts not in hist.index:
+        out["汇总"] = f"历史序列缺少 {day} 当天数据，无法做全景扫描"
+        return out
+
+    if bl_range is not None:
+        win_mask = ((hist.index >= pd.Timestamp(bl_range[0]))
+                    & (hist.index <= pd.Timestamp(bl_range[1])))
+        win_txt = f"{bl_range[0]} ~ {bl_range[1]}"
+    else:
+        win_mask = ((hist.index < ts)
+                    & (hist.index >= ts - pd.Timedelta(days=lookback)))
+        win_txt = f"过去 {lookback} 天"
+
+    skip = set(exclude or ())
+    rows: list[dict[str, Any]] = []
+    for meta in SCAN_METRICS:
+        key = meta["key"]
+        if key in skip:
+            continue
+        if key not in hist.columns:
+            out["缺失列"].append(key)
+            continue
+
+        raw_today = hist.loc[ts, key]
+        today = float(raw_today) if pd.notna(raw_today) else None
+        window = hist.loc[win_mask, key].dropna()
+        bl = stat_thresholds.robust_baseline(window.tolist(),
+                                             min_sigma=meta["min_sigma"])
+        base = float(bl["center"]) if pd.notna(bl["center"]) else None
+        z = stat_thresholds.z_score(today, bl) if today is not None else float("nan")
+        dev = (((today / base) - 1) * 100
+               if (today is not None and base not in (None, 0)) else None)
+
+        level = _scan_level(z, dev, today, base)
+        # 趋势与「当日偏离」是两件事：今天正常、但连跌一周，同样要摆到台面上。
+        _t5 = trend_stats(hist, key, day=day, window=5, better=meta["better"])
+        rows.append({
+            "指标": key,
+            "层级": meta["tier"],
+            "时序": meta["lag"],
+            "当日": round(today, 4) if today is not None else None,
+            "基线": round(base, 4) if base is not None else None,
+            "单位": meta["unit"],
+            "偏离σ": None if pd.isna(z) else round(float(z), 1),
+            "变化率": None if dev is None else round(dev, 1),
+            "判定": _scan_dir(today, base, meta["better"]),
+            "强度": level,
+            "趋势": trend_label(_t5, meta["better"]),
+            "来源": meta["src"],
+            # 排序分：有 z 用 |z|，否则把变化率折算到同一量纲（25% ≈ 1σ）
+            "_score": (abs(float(z)) if not pd.isna(z)
+                       else (abs(dev) / 25.0 if dev is not None else -1.0)),
+        })
+
+    # 排序：恶化优先 → 强度 → 偏离幅度
+    order = {"恶化": 0, "—": 1, "改善": 2}
+    lv_order = {"显著": 0, "注意": 1, "轻微": 2, "持平": 3, "无可比": 4}
+    rows.sort(key=lambda r: (order.get(r["判定"], 1),
+                             lv_order.get(r["强度"], 9),
+                             -r["_score"]))
+    for r in rows:
+        r.pop("_score", None)
+
+    out["逐列"] = rows
+    out["列数"] = len(rows)
+    out["已排除"] = sorted(skip)
+    # 口径说明是给店长看的（详情页「排查依据」标题右侧的灰字），
+    # 所以写「平时水平（取中位数，剔掉极端值）」而不是「稳健基线（中位数 + MAD）」。
+    out["扫描口径"] = (f"该店 {win_txt} 的平时水平（取中位数、剔掉极端值，不含当天），"
+                     f"共查 {len(rows)} 项"
+                     + (f"（同一件事的两种说法只算一项：{'、'.join(sorted(skip))}）"
+                        if skip else ""))
+
+    sig_worse = [r for r in rows if r["判定"] == "恶化" and r["强度"] == "显著"]
+    note_worse = [r for r in rows if r["判定"] == "恶化" and r["强度"] == "注意"]
+    clean = [r for r in rows if r["强度"] == "持平"]
+    unknowable = [r for r in rows if r["强度"] == "无可比"]
+    out["显著恶化"] = [r["指标"] for r in sig_worse]
+
+    def _tag(r: dict[str, Any]) -> str:
+        if r["偏离σ"] is not None:
+            s = abs(float(r["偏离σ"]))
+            # 与前端表格同口径：写成"是平时波动的几倍"，不写 σ
+            return (f"{r['指标']} {s:.0f} 倍波动" if s >= 10
+                    else f"{r['指标']} {s:.1f} 倍波动")
+        if r["变化率"] is not None:
+            return f"{r['指标']}{r['变化率']:+.0f}%"
+        return r["指标"]
+
+    if sig_worse:
+        txt = (f"除了这次报警的指标，{len(rows)} 项里还有 {len(sig_worse)} 项明显变差："
+               + "、".join(_tag(r) for r in sig_worse))
+        if note_worse:
+            txt += "；另外 " + "、".join(_tag(r) for r in note_worse) + " 也有点不对劲"
+    elif note_worse:
+        txt = (f"除了这次报警的指标，{len(rows)} 项里没有明显变差的，但有 "
+               + "、".join(_tag(r) for r in note_worse) + " 有点不对劲")
+    else:
+        txt = f"除了这次报警的指标，{len(rows)} 项都在正常起伏范围内"
+    if clean:
+        txt += f"；{len(clean)} 项跟平时一样"
+    if unknowable:
+        txt += f"；{'、'.join(r['指标'] for r in unknowable)} 没有历史数据，比不了"
+
+    # 趋势单独说：这些列可能"今天都没越界"，但连跌一周才是真问题
+    trending = [r for r in rows if r.get("趋势")
+                and r["指标"] not in {x["指标"] for x in sig_worse}]
+    if trending:
+        txt += ("；另外 " + "、".join(f"{r['指标']}（{r['趋势']}）" for r in trending[:4])
+                + " 连续在变差，每天都只差一点，方向却一直没变")
+    out["汇总"] = txt
+    return out
+
+
 def _new_staff_signal(hist: pd.DataFrame | None, day: date) -> dict[str, Any]:
     """
     「人」的因素：新人占比 / 平均司龄 vs 30 天基线。
-
     为什么单独抽成一个信号？
         排班表是第 5 张表，很多门店根本没有。把它做成"可选信号"而不是
         硬依赖，缺表时整条支线降级（available=False），其他规则照跑。
@@ -1530,6 +2430,501 @@ def _new_staff_signal(hist: pd.DataFrame | None, day: date) -> dict[str, Any]:
         "说明": "；".join(reasons) if reasons else "人员结构无显著变化",
     })
     return out
+
+
+# ============================================================
+# 按信号动态下钻：全景扫描发现哪列恶化，就补那列的明细聚合
+# ============================================================
+# 为什么不是"每类异常固定带几张表的明细"：
+#   固定带，要么带不全（S01 的到店异常切片里没有投诉明细，跨域归因只能靠
+#   一个聚合数字猜），要么无脑带一堆无关明细（token 白烧、还稀释重点）。
+#   改成"信号驱动"：只有真的动了的列，才把它的明细摊开。
+#
+# 铁律：下钻到「聚合」为止，永远不给原始行。
+#   聚合的每个数字都能回到表里数一遍；原始行给出去，模型会综合出
+#   你无法逐条复核的结论 —— 那就失去了可审计性。
+#
+# 只能下钻 3 类 —— 另外几类不是没写，是数据里没有对应字段（见 _DRILL_UNSUPPORTED）。
+
+_DRILL_OF_SIGNAL: dict[str, str] = {
+    "投诉滞留": "complaint", "投诉处理时长": "complaint",
+    "投诉率": "complaint", "投诉件数": "complaint",
+    "交付周期": "delivery",
+    "新人占比": "staff", "平均司龄": "staff", "在岗人数": "staff",
+}
+
+# 数据格式已定、不新增字段，所以这几列只能给聚合值，给不了明细。
+# 必须如实标注 —— 否则模型会以为"没有这个信息"等于"这个信息不存在问题"。
+_DRILL_UNSUPPORTED: dict[str, str] = {
+    "缺货型号数": "门店日报只记『缺货型号数』，没有型号清单字段，无法列出缺了哪几款",
+    "改约率": "预约表只有『状态=改约』，没有改约原因字段，无法区分客户改期 / 门店排期冲突",
+    "改约数": "同上",
+    "等待时长": "门店日报只有当日均值，没有分时段 / 分工位明细",
+    "预约量": "预约表可按确认方式拆分（见《未到店_确认方式分布》），但没有客户意向字段",
+    "到店率": "主指标；明细见《未到店_确认方式分布》与《未到店_按确认方式分布》，不再重复下钻",
+    "成交率": "日报只有一个比率，无成交明细（没有客单价、没有成交人），无法归到人或型号",
+}
+
+
+def _drill_complaint(tables: dict[str, pd.DataFrame], store: str, day: date) -> dict[str, Any]:
+    """投诉类信号的下钻：滞留单的类型分布 + 逐单天数 + 是否关联延迟交付。"""
+    comp = tables.get("complaint")
+    deliv = tables.get("delivery")
+    _, det = calc_complaint_aging(comp, store, day)
+    if det is None or det.empty:
+        # 处理时长恶化但没有未结单：说明是「已结单办得慢」，不是积压。
+        # 这两种形态的动作完全不同（催办 vs 查流程），必须分开说。
+        dur_mean, det2 = calc_complaint_duration(comp, store, day)
+        if det2 is None or det2.empty:
+            return {"可用": False, "说明": "近 30 天无投诉记录"}
+        out: dict[str, Any] = {
+            "形态": "无未结单，但已结单处理慢",
+            "近30天投诉单数": int(len(det2)),
+            "平均处理时长天": round(float(dur_mean), 1) if pd.notna(dur_mean) else None,
+        }
+        if "类型" in det2.columns:
+            out["近30天类型分布"] = {str(k): int(v) for k, v in
+                                det2["类型"].astype(str).value_counts().items()}
+        # 当日类型分布单独给：报警是「当日激增」，要看的是
+        # 「今天多出来的那几件是什么类型」以及「这个类型在常态里是不是本来就有」。
+        # 只给 30 天分布，模型分不清"结构变化"和"总量放大"。
+        _today = _slice(comp, store, day)
+        if _today is not None and not _today.empty and "类型" in _today.columns:
+            out["当日投诉单数"] = int(len(_today))
+            out["当日类型分布"] = {str(k): int(v) for k, v in
+                              _today["类型"].astype(str).value_counts().items()}
+            # 当日占比 - 30 天占比：正数说明这类投诉今天异常集中
+            _base_cnt = max(int(len(det2)), 1)
+            _shift = {}
+            for k, v in out["当日类型分布"].items():
+                _b = out["近30天类型分布"].get(k, 0)
+                d_pp = (v / max(len(_today), 1) - _b / _base_cnt) * 100
+                if abs(d_pp) >= 10:
+                    _shift[k] = round(d_pp, 0)
+            if _shift:
+                out["结构偏移_百分点"] = _shift
+        if "处理时长" in det2.columns:
+            d = pd.to_numeric(det2["处理时长"], errors="coerce").dropna()
+            out["时长分档"] = {"≤3天": int((d <= 3).sum()), "4-7天": int(((d > 3) & (d <= 7)).sum()),
+                             ">7天": int((d > 7).sum())}
+        return out
+
+    out = {"形态": "存在未结单（积压）", "滞留单数": int(len(det)),
+           "平均滞留天": round(float(det["滞留天数"].mean()), 1)}
+    if "类型" in det.columns:
+        out["类型分布"] = {str(k): int(v) for k, v in
+                         det["类型"].astype(str).value_counts().items()}
+
+    # 逐单（脱敏成 #1/#2，按滞留天数降序只给前 5 条）
+    late_ids: set[str] = set()
+    if deliv is not None and not deliv.empty and "状态" in deliv.columns:
+        late_ids = set(deliv.loc[deliv["状态"].astype(str) == "延迟", "验配编号"]
+                       .astype(str).str.strip())
+    items = []
+    for i, (_, r) in enumerate(det.sort_values("滞留天数", ascending=False).head(5).iterrows(), 1):
+        linked = None
+        vno = str(r.get("关联验配编号") or "").strip()
+        if "关联验配编号" in det.columns:
+            linked = bool(vno and vno in late_ids)
+        items.append({
+            "单号": f"#{i}",
+            "类型": str(r.get("类型") or "").strip() or "未填",
+            "滞留天数": int(r["滞留天数"]),
+            "关联延迟交付": linked,
+        })
+    out["逐单"] = items
+    _n_linked = sum(1 for x in items if x.get("关联延迟交付") is True)
+    out["关联交付覆盖率"] = round(_n_linked / len(items), 2) if items else None
+    return out
+
+
+def _drill_delivery(tables: dict[str, pd.DataFrame], store: str, day: date) -> dict[str, Any]:
+    """交付类信号的下钻：按产品类型拆延迟单 + 周期分档。"""
+    sub = _slice(tables.get("delivery"), store, day, "交付日期")
+    if sub is None or sub.empty:
+        return {"可用": False, "说明": "当日无交付单"}
+    out: dict[str, Any] = {"当日交付单数": int(len(sub))}
+    cyc = pd.to_numeric(sub["周期_天"], errors="coerce") if "周期_天" in sub.columns else None
+    if cyc is not None:
+        out["平均周期天"] = round(float(cyc.mean()), 1) if cyc.notna().any() else None
+        out["周期分档"] = {"≤7天": int((cyc <= 7).sum()), "8-14天": int(((cyc > 7) & (cyc <= 14)).sum()),
+                         ">14天": int((cyc > 14).sum())}
+    if "产品类型" in sub.columns:
+        rows = []
+        for prod, g in sub.groupby(sub["产品类型"].astype(str)):
+            c = pd.to_numeric(g.get("周期_天"), errors="coerce")
+            rows.append({
+                "产品类型": prod,
+                "单数": int(len(g)),
+                "平均周期天": round(float(c.mean()), 1) if c.notna().any() else None,
+                "延迟单数": int((g["状态"].astype(str) == "延迟").sum()) if "状态" in g.columns else None,
+            })
+        rows.sort(key=lambda r: -(r["延迟单数"] or 0))
+        out["按产品类型"] = rows[:5]
+    return out
+
+
+def _drill_staff(tables: dict[str, pd.DataFrame], store: str, day: date) -> dict[str, Any]:
+    """人员类信号的下钻：在岗人员的岗位 × 资历结构。"""
+    sub = _slice(tables.get("staff_roster"), store, day)
+    if sub is None or sub.empty:
+        return {"可用": False, "说明": "排班表无当日记录"}
+    if "在岗状态" in sub.columns:
+        on = sub[sub["在岗状态"].astype(str) != "休息"]
+        if not on.empty:
+            sub = on
+    out: dict[str, Any] = {"在岗人数": int(len(sub))}
+    if "岗位" in sub.columns:
+        rows = []
+        for post, g in sub.groupby(sub["岗位"].astype(str)):
+            t = pd.to_numeric(g.get("司龄_月"), errors="coerce")
+            rows.append({
+                "岗位": post,
+                "人数": int(len(g)),
+                "平均司龄月": round(float(t.mean()), 1) if t.notna().any() else None,
+                "新人(司龄<3月)": int((t < NEW_STAFF_MONTHS).sum()) if t.notna().any() else None,
+            })
+        rows.sort(key=lambda r: -(r["新人(司龄<3月)"] or 0))
+        out["按岗位"] = rows
+    if "资质等级" in sub.columns:
+        out["资质分布"] = {str(k): int(v) for k, v in
+                         sub["资质等级"].astype(str).value_counts().items()}
+    return out
+
+
+def drilldown_by_signals(
+    tables: dict[str, pd.DataFrame],
+    store: str,
+    day: date,
+    scan: dict[str, Any],
+    primary: str = "",
+) -> dict[str, Any]:
+    """按「报警指标自身 + 全景扫描的显著/注意恶化列」补明细聚合。
+
+    为什么要把报警指标自身也算进来：
+      同族排除（_TYPE_SELF_FAMILY）是为了不把「同族共振」当成独立证据，
+      但下钻不是证据 —— 它是把**当前这个问题本身**摊开。
+      投诉滞留报警了，却不带滞留单明细，等于让人摸黑办案。
+      所以：扫描恶化列 → 跨域线索；报警指标自身 → 展开问题。来源分开标注。
+
+    参数 scan 是 scan_all_metrics 的返回值；primary 是报警指标键。
+    """
+    rows = scan.get("逐列") or []
+    scan_hit = [str(r.get("指标")) for r in rows
+                if r.get("判定") == "恶化" and r.get("强度") in ("显著", "注意")]
+
+    hit: list[str] = []
+    if primary:
+        hit.append(primary)
+    for k in scan_hit:
+        if k not in hit:
+            hit.append(k)
+
+    out: dict[str, Any] = {"触发信号": hit,
+                           "来源": {"报警指标自身": primary or None, "扫描发现": scan_hit}}
+    kinds: list[str] = []
+    for key in hit:
+        kind = _DRILL_OF_SIGNAL.get(key)
+        if kind and kind not in kinds:
+            kinds.append(kind)
+
+    if "complaint" in kinds:
+        out["投诉明细"] = _drill_complaint(tables, store, day)
+    if "delivery" in kinds:
+        out["交付明细"] = _drill_delivery(tables, store, day)
+    if "staff" in kinds:
+        out["人员明细"] = _drill_staff(tables, store, day)
+
+    unsupported = {k: v for k, v in _DRILL_UNSUPPORTED.items() if k in hit}
+    if unsupported:
+        out["无法下钻"] = unsupported
+    if not kinds and not unsupported:
+        out["说明"] = "无显著恶化信号，不做下钻"
+    return out
+
+
+# ============================================================
+# 交叉验证：四支线排除法（除「投诉激增」外的三类）
+# ============================================================
+# 四支线的意义是**排除**，不是"把所有可能性列一遍"：
+# 每条支线必须对应一个候选归因，逐条给出「恶化 / 正常」，
+# 读者才能看到"排除到最后只剩下哪一个"。支线不对应候选归因，排除了也收敛不了。
+
+def _finish_cross(checks: list[dict[str, Any]]) -> dict[str, Any]:
+    """收尾成 _交叉验证 结构 —— 与投诉激增同构，前端用同一套表格渲染。"""
+    worsened = [c["支线"] for c in checks if c.get("同步恶化") is True]
+    excluded = [c["支线"] for c in checks if c.get("同步恶化") is False]
+    missing = [c["支线"] for c in checks if c.get("同步恶化") is None]
+    if worsened:
+        summary = f"同步恶化：{'、'.join(worsened)}"
+        if excluded:
+            summary += f"；已排除：{'、'.join(excluded)}"
+        if missing:
+            summary += f"；数据缺失：{'、'.join(missing)}"
+    elif missing:
+        summary = f"未发现恶化支线，但 {'、'.join(missing)} 数据缺失，结论置信度受限"
+    else:
+        # 四条全正常本身就是证据：外部因素都排除了，问题只能出在处理机制上
+        # （S03 就是这种形态：工单不多、类型分散、没有交付关联，但就是没人处理）
+        summary = "四条支线均未恶化 → 排除外部因素，问题出在处理机制/流程本身"
+    return {"排查顺序": [c["支线"] for c in checks],
+            "逐条结论": checks, "汇总": summary}
+
+
+def _win_mean(hist, col: str, day: date, bl_range, default_days: int = 7) -> float:
+    """从历史序列取某个指标在基线窗口内的均值；没有数据返回 NaN。"""
+    if hist is None or hist.empty or col not in hist.columns:
+        return np.nan
+    ts = pd.Timestamp(day)
+    if bl_range is not None:
+        win = hist.loc[(hist.index >= pd.Timestamp(bl_range[0])) &
+                       (hist.index <= pd.Timestamp(bl_range[1])), col].dropna()
+    else:
+        win = hist.loc[(hist.index < ts) &
+                       (hist.index >= ts - pd.Timedelta(days=default_days)), col].dropna()
+    return float(win.mean()) if len(win) else np.nan
+
+
+def _branch(checks: list[dict[str, Any]], name: str, today, base,
+            worsened: bool, yes_txt: str, no_txt: str, kind: str = "num") -> None:
+    """写一条支线结论。today/base 为空时视为缺数据（同步恶化=None）。"""
+    def _fmt(v):
+        if v is None or (isinstance(v, float) and pd.isna(v)):
+            return None
+        return round(float(v) * 100, 1) if kind == "pct" else round(float(v), 1)
+
+    t, b = _fmt(today), _fmt(base)
+    if t is None:
+        checks.append({"支线": name, "结论": f"{name}数据缺失，无法排除",
+                       "同步恶化": None})
+        return
+    checks.append({"支线": name, "当日": t, "基线": b,
+                   "结论": yes_txt if worsened else no_txt,
+                   "同步恶化": bool(worsened)})
+
+
+def _cross_arrival(f: dict[str, Any], hist, day: date, bl_range) -> dict[str, Any]:
+    """到店异常：触达 / 体验 / 需求 / 人员。四条各对应一个候选归因。"""
+    checks: list[dict[str, Any]] = []
+
+    # ① 触达 —— 对应「触达失效」
+    low = _num(f.get("低触达质量占比_短信及未确认"), np.nan)
+    way = f.get("未到店_确认方式占比") or {}
+    unconf = _num(way.get("未确认"), 0.0)
+    if pd.notna(low):
+        bad = bool(low >= 0.5 or unconf >= 0.3)
+        _branch(checks, "预约触达", low, None, bad,
+                f"未到店单中 {low:.0%} 为短信确认或未确认（未确认 {unconf:.0%}）"
+                f"→ 触达环节失效，客户不知道自己有预约",
+                f"未到店单中仅 {low:.0%} 为弱触达 → 可排除「触达失效」", kind="pct")
+    else:
+        _branch(checks, "预约触达", None, None, False, "", "")
+
+    # ② 体验 —— 对应「到店体验差」
+    wait_dev = _num(f.get("等待时长偏离_百分比"), np.nan)
+    if pd.notna(wait_dev):
+        bad = bool(wait_dev >= 25)
+        _branch(checks, "到店体验", f.get("当日平均等待时长_分钟"),
+                f.get("等待时长基线_分钟"), bad,
+                f"等待时长 {f.get('当日平均等待时长_分钟')} 分，较基线高 {wait_dev:+.0f}%"
+                f"→ 客户等太久不愿再来",
+                "等待时长与平时持平 → 可排除「到店体验差」")
+
+    # ③ 需求 —— 对应「真实需求下降」
+    total = _num(f.get("预约总量"), np.nan)
+    base_total = _win_mean(hist, "预约量", day, bl_range)
+    if pd.notna(total) and pd.notna(base_total) and base_total > 0:
+        drop = (total / base_total - 1) * 100
+        bad = bool(drop <= -20)
+        _branch(checks, "客户需求", total, base_total, bad,
+                f"预约量 {int(total)} 单，较基线 {base_total:.0f} 单下滑 {abs(drop):.0f}%"
+                f"→ 客户压根没约，不是到店环节的问题",
+                f"预约量 {int(total)} 单，与基线 {base_total:.0f} 单持平"
+                f"→ 可排除「需求下降」")
+    else:
+        _branch(checks, "客户需求", None, None, False, "", "")
+
+    # ④ 人员 —— 对应「人员结构突变」
+    staff = f.get("人员结构") or {}
+    if staff.get("可用"):
+        bad = bool(staff.get("触发"))
+        _branch(checks, "人员结构", staff.get("当日新人占比"),
+                staff.get("基线新人占比"), bad,
+                f"人员结构异常：{staff.get('说明')} → 预约确认动作可能没人做到位",
+                "人员结构与平时一致 → 可排除「新人因素」", kind="pct")
+    else:
+        _branch(checks, "人员结构", None, None, False, "", "")
+
+    return _finish_cross(checks)
+
+
+def _cross_delivery(f: dict[str, Any], hist, day: date, bl_range) -> dict[str, Any]:
+    """交付超时：缺货 / 产能 / 型号集中 / 人员。"""
+    checks: list[dict[str, Any]] = []
+
+    # ① 缺货 —— 对应「供应链缺货」
+    shortage = _num(f.get("当日缺货型号数"), np.nan)
+    s_base = _num(f.get("缺货型号数7日基线"), np.nan)
+    if pd.notna(shortage):
+        bad = bool(shortage >= 3 and (pd.isna(s_base) or shortage >= max(s_base * 1.5, 2)))
+        _branch(checks, "供应链缺货", shortage, s_base, bad,
+                f"缺货型号 {int(shortage)} 个，基线 {s_base:.1f} 个"
+                f"→ 卡在物料，不是加工能力",
+                f"缺货型号仅 {int(shortage)} 个（基线 {s_base:.1f}）→ 可排除「供应链缺货」")
+
+    # ② 产能 —— 对应「产能不足」
+    delay_n = _num(f.get("延迟单数"), np.nan)
+    normal_n = _num(f.get("正常单数"), np.nan)
+    if pd.notna(delay_n) and pd.notna(normal_n):
+        tot = delay_n + normal_n
+        share = delay_n / tot if tot else 0.0
+        bad = bool(share >= 0.3)
+        _branch(checks, "交付产能", share, None, bad,
+                f"当日交付 {int(tot)} 单里 {int(delay_n)} 单延迟（{share:.0%}）"
+                f"→ 交付环节整体承压（也可能是缺货的后果，不等于产能不足）",
+                f"当日交付 {int(tot)} 单里仅 {int(delay_n)} 单延迟（{share:.0%}）"
+                f"→ 可排除「产能不足」", kind="pct")
+
+    # ③ 型号集中 —— 辅助判断缺货范围
+    by_prod = f.get("延迟单_按产品类型分布") or {}
+    if by_prod:
+        prod, cnt = max(by_prod.items(), key=lambda kv: kv[1])
+        total_delay = sum(by_prod.values()) or 1
+        share = cnt / total_delay
+        bad = bool(share >= 0.6 and total_delay >= 3)
+        _branch(checks, "型号集中度", share, None, bad,
+                f"延迟集中在「{prod}」（{cnt}/{total_delay} 单，{share:.0%}）"
+                f"→ 指向单一型号的供应链问题",
+                f"延迟分散在 {len(by_prod)} 个产品类型 → 不是单一型号问题", kind="pct")
+
+    # ④ 人员 —— 对应「人员结构突变」
+    staff = f.get("人员结构") or {}
+    if staff.get("可用"):
+        bad = bool(staff.get("触发"))
+        _branch(checks, "人员结构", staff.get("当日新人占比"),
+                staff.get("基线新人占比"), bad,
+                f"人员结构异常：{staff.get('说明')} → 作业效率低，拉长了周期",
+                "人员结构与平时一致 → 可排除「新人因素」", kind="pct")
+    else:
+        _branch(checks, "人员结构", None, None, False, "", "")
+
+    return _finish_cross(checks)
+
+
+def _cross_complaint(f: dict[str, Any], hist, day: date, bl_range) -> dict[str, Any]:
+    """投诉滞留：交付关联 / 工单负荷 / 客诉结构 / 人员。"""
+    checks: list[dict[str, Any]] = []
+
+    # ① 交付关联 —— 对应「因交付延误引发的连锁客诉」
+    cross = f.get("关联延迟交付") or {}
+    cover = _num(cross.get("关联覆盖率"), np.nan)
+    if pd.notna(cover):
+        bad = bool(cover >= 0.5)
+        _branch(checks, "交付关联", cover, None, bad,
+                f"{cover:.0%} 的滞留客诉能反查到延迟交付单 → 根子在交付",
+                f"仅 {cover:.0%} 能关联到延迟交付 → 可排除「交付延误」", kind="pct")
+
+    # ② 工单负荷 —— 处理不过来 vs 没人处理
+    today_n = _num(f.get("滞留投诉单数"), np.nan)
+    surge_base = _win_mean(hist, "投诉件数", day, bl_range, default_days=30)
+    if pd.notna(today_n) and pd.notna(surge_base):
+        # 用"当日新增量"判断是否量太大；滞留单数不含新增，故不直接比
+        new_n = _num(f.get("当日新增投诉件数"), np.nan)
+        if pd.notna(new_n) and surge_base > 0:
+            ratio = new_n / max(surge_base, 0.1)
+            bad = bool(ratio >= 2)
+            _branch(checks, "工单负荷", new_n, surge_base, bad,
+                    f"当日新增 {int(new_n)} 件，是基线 {surge_base:.2f} 件的 {ratio:.1f} 倍"
+                    f"→ 量太大处理不过来",
+                    f"当日新增 {int(new_n)} 件，基线 {surge_base:.2f} 件 → 负荷正常，"
+                    f"可排除「处理不过来」")
+        else:
+            _branch(checks, "工单负荷", None, None, False, "", "")
+    else:
+        _branch(checks, "工单负荷", None, None, False, "", "")
+
+    # ③ 客诉结构 —— 对应「单一服务态度问题」
+    types = f.get("滞留投诉_类型分布") or {}
+    total = sum(types.values()) or 0
+    if total:
+        resp = types.get("售后响应慢", 0)
+        share = resp / total
+        bad = bool(share >= 0.6 and resp >= 2)
+        _branch(checks, "客诉结构", share, None, bad,
+                f"{resp}/{total} 单是「售后响应慢」（{share:.0%}）"
+                f"→ 问题在处理时效，不是个别态度问题",
+                f"客诉类型分散（{len(types)} 类），无单类占主导", kind="pct")
+
+    # ④ 人员 —— 客服人手足不足
+    staff = f.get("人员结构") or {}
+    if staff.get("可用"):
+        bad = bool(staff.get("触发"))
+        _branch(checks, "人员结构", staff.get("当日新人占比"),
+                staff.get("基线新人占比"), bad,
+                f"人员结构异常：{staff.get('说明')} → 处理动作不熟，滞留被拖长",
+                "人员结构与平时一致 → 可排除「新人因素」", kind="pct")
+    else:
+        _branch(checks, "人员结构", None, None, False, "", "")
+
+    return _finish_cross(checks)
+
+
+def _cross_deal(f: dict[str, Any], hist, day: date, bl_range) -> dict[str, Any]:
+    """成交率下滑：客流 / 试听体验 / 产品匹配 / 人员。
+
+    第一条「到店客流」是前置排除：若到店率也同步恶化，说明跌的是客流质量
+    （来的都是低意向客户），不能把账算在转化环节。
+    """
+    checks: list[dict[str, Any]] = []
+
+    # ① 到店客流 —— 前置排除项
+    arrive = _num(f.get("到店率"), np.nan)
+    arrive_base = _num(f.get("基线到店率"), np.nan)
+    if pd.notna(arrive) and pd.notna(arrive_base) and arrive_base > 0:
+        drop = (arrive / arrive_base - 1) * 100
+        bad = bool(drop <= -15)
+        _branch(checks, "到店客流", arrive, arrive_base, bad,
+                f"到店率 {arrive:.1%}，较基线 {arrive_base:.1%} 下滑 {abs(drop):.0f}%"
+                f"→ 来的客户本身就少了，成交率下跌可能是客流质量下降",
+                f"到店率 {arrive:.1%} 与基线 {arrive_base:.1%} 持平"
+                f"→ 客流没问题，跌在转化环节", kind="pct")
+    else:
+        _branch(checks, "到店客流", None, None, False, "", "")
+
+    # ② 试听体验 —— 对应「试听体验不佳」
+    wait_dev = _num(f.get("等待时长偏离_百分比"), np.nan)
+    if pd.notna(wait_dev):
+        bad = bool(wait_dev >= 25)
+        _branch(checks, "试听体验", f.get("当日平均等待时长_分钟"),
+                f.get("等待时长基线_分钟"), bad,
+                f"等待 {f.get('当日平均等待时长_分钟')} 分钟，较基线高 {wait_dev:+.0f}%"
+                f"→ 试听体验被打断，客户没耐心听完就放弃了",
+                "等待时长与平时持平 → 可排除「试听体验差」")
+
+    # ③ 产品匹配 —— 对应「产品匹配度不足」
+    shortage = _num(f.get("当日缺货型号数"), np.nan)
+    s_base = _num(f.get("缺货型号数7日基线"), np.nan)
+    if pd.notna(shortage):
+        bad = bool(shortage >= 3 and (pd.isna(s_base) or shortage >= max(s_base * 1.5, 2)))
+        _branch(checks, "产品匹配", shortage, s_base, bad,
+                f"缺货 {int(shortage)} 个型号（基线 {s_base:.1f}）"
+                f"→ 只能推替代型号，客户不认，成交被劝退",
+                f"缺货仅 {int(shortage)} 个型号 → 可排除「产品匹配不足」")
+    else:
+        _branch(checks, "产品匹配", None, None, False, "", "")
+
+    # ④ 人员结构 —— 对应「验配师手法/专业度不足」
+    staff = f.get("人员结构") or {}
+    if staff.get("可用"):
+        bad = bool(staff.get("触发"))
+        _branch(checks, "人员结构", staff.get("当日新人占比"),
+                staff.get("基线新人占比"), bad,
+                f"人员结构异常：{staff.get('说明')} → 验配师手法不熟，成交被劝退",
+                "人员结构与平时一致 → 可排除「验配师因素」", kind="pct")
+    else:
+        _branch(checks, "人员结构", None, None, False, "", "")
+
+    return _finish_cross(checks)
 
 
 def _slice_arrival(tables, store, day, md, avail, hist=None, bl_range=None) -> dict[str, Any]:
@@ -1597,7 +2992,7 @@ def _slice_arrival(tables, store, day, md, avail, hist=None, bl_range=None) -> d
     staff_sig = _new_staff_signal(hist, day)
     avail["排班记录（人员结构）"] = "正常" if staff_sig["可用"] else "缺失（人员支线降级）"
 
-    return {
+    out = {
         "预约总量": total,
         "改约数": rescheduled,
         "取消数": cancelled,
@@ -1615,6 +3010,9 @@ def _slice_arrival(tables, store, day, md, avail, hist=None, bl_range=None) -> d
         "等待时长偏离_百分比": wait_dev if pd.notna(wait_dev) else None,
         "人员结构": staff_sig,
     }
+    # 四支线排查跟着切片走，保证页面表格与归因用的是同一份判定
+    out["_交叉验证"] = _cross_arrival(out, hist, day, bl_range)
+    return out
 
 
 def _slice_delivery(tables, store, day, md, avail, hist=None, bl_range=None) -> dict[str, Any]:
@@ -1664,7 +3062,7 @@ def _slice_delivery(tables, store, day, md, avail, hist=None, bl_range=None) -> 
     staff_sig = _new_staff_signal(hist, day)
     avail["排班记录（人员结构）"] = "正常" if staff_sig["可用"] else "缺失（人员支线降级）"
 
-    return {
+    out = {
         "当日平均交付周期_天": round(_num(md["交付周期"]["value"], np.nan), 1) if pd.notna(md["交付周期"]["value"]) else None,
         "交付周期7日基线_天": round(_num(md["交付周期"]["baseline"], np.nan), 1) if pd.notna(md["交付周期"]["baseline"]) else None,
         "当日交付单数": int(len(sub)),
@@ -1676,9 +3074,11 @@ def _slice_delivery(tables, store, day, md, avail, hist=None, bl_range=None) -> 
         "缺货型号数7日基线": round(shortage_base, 1) if pd.notna(shortage_base) else None,
         "人员结构": staff_sig,
     }
+    out["_交叉验证"] = _cross_delivery(out, hist, day, bl_range)
+    return out
 
 
-def _slice_complaint(tables, store, day, md, avail) -> dict[str, Any]:
+def _slice_complaint(tables, store, day, md, avail, hist=None, bl_range=None) -> dict[str, Any]:
     """
     【投诉滞留】切片
     对应 PRD 4.3：滞留投诉的类型 + 反查该客诉背后是否有延迟交付记录。
@@ -1743,8 +3143,9 @@ def _slice_complaint(tables, store, day, md, avail) -> dict[str, Any]:
     if cross.get("关联覆盖率", 0) < 0.5:
         confidence_cap = min(confidence_cap, 0.65)
 
-    return {
+    out = {
         "滞留投诉单数": n,
+        "当日新增投诉件数": int(_num(calc_complaint_count(comp, store, day), 0)),
         "样本量是否充足": sample_ok,
         "置信度上限": confidence_cap,
         "样本量说明": ("样本量充足（≥3 单）" if sample_ok
@@ -1755,6 +3156,8 @@ def _slice_complaint(tables, store, day, md, avail) -> dict[str, Any]:
         "滞留投诉_逐单滞留天数": [int(a) for a in ages],
         "关联延迟交付": cross,
     }
+    out["_交叉验证"] = _cross_complaint(out, hist, day, bl_range)
+    return out
 
 
 def _slice_complaint_surge(tables, store, day, md, avail, snap=None) -> dict[str, Any]:
@@ -1892,15 +3295,74 @@ def _slice_complaint_surge(tables, store, day, md, avail, snap=None) -> dict[str
 SYSTEM_PROMPT = """你是连锁听力健康门店的「经营异常归因助手」，服务对象是门店店长。
 
 # 你的输入
-用户会给你一个 JSON，包含三部分：
-- _元信息：门店编号、日期、异常类型
+用户会给你一个 JSON，包含：
+- _元信息：门店编号、日期、异常类型、基线口径
 - _数据可用性：每个数据源是否正常（若某项为「缺失」，你必须降低置信度并在证据中说明）
-- 特征：这是系统在数据仓库里**预先聚合好的统计特征**，不是原始业务明细
+- 候选归因：**本异常类型的主推项**，按相关性从高到低排列，应优先在这里选
+- 全部可选归因：可接受的全集，含跨域传导项（如「客诉积压引发的客户流失」）
+- 特征：系统在数据仓库里**预先聚合好的统计特征**，不是原始业务明细
+
+# 最重要的一节：特征._全景扫描
+系统每次报警都会把该店 **15 个经营指标全部算一遍**，不做筛选，结果在
+`特征._全景扫描.逐列`，每列带六个字段：
+
+- **层级**：输入（客户/资源/排班，只能是「因」）｜过程（履约与处理，可因可果）｜结果（经营产出，几乎只能是「果」）
+- **时序**：先行｜同步｜滞后
+- **偏离σ**：相对该店**自身**稳健基线的标准差倍数。|σ|≥3 显著，2~3 注意，1~2 轻微，<1 持平
+- **变化率**：当日相对基线的百分比变化（计数型指标 MAD 常为 0，以变化率判断）
+- **强度**：显著／注意／轻微／持平／**无可比**
+- **判定**：按指标自身方向给出的「恶化／改善／—」（交付周期涨是恶化，到店率涨是改善）
+
+必须遵守的五条：
+1. **先读全景扫描，再下结论。** 归因必须能从「判定=恶化」的列推出来，不能只凭业务直觉。
+2. **因果方向不能反。** 结果类（到店率、成交率、投诉率、投诉件数）不能当作输入类
+   （缺货型号数、改约率、预约量、新人占比、平均司龄、在岗人数）变化的**原因**；反之才合理。
+   唯一例外是**跨周期滞后效应**：结果类可经由「客户流失、口碑下降」影响后续几天的输入类，
+   但必须明确写出「跨期」，并说明影响窗口。
+3. **「持平」是证据，「无可比」不是证据。** 强度为「持平」的列可以说「与基线一致 → 可排除 X」；
+   强度为「无可比」的列只能说「缺数据、无法排除 X」，绝不能说成「没问题」。
+4. **允许且鼓励跨域归因。** 如果当前是到店率下跌，而全景扫描显示投诉率/投诉处理时长/投诉件数
+   显著恶化，你可以选「客诉积压引发的客户流失」——这正是全查的目的。
+5. **选了非主推项必须在证据里点名跨域依据**：列出是哪一列、偏离多少、为什么能跨域解释。
+
+# 按信号下钻（特征._下钻）
+系统会把「报警指标自身」和「全景扫描里恶化的列」的明细摊开，放在 `特征._下钻`：
+
+- **触发信号**：这次下钻被哪几列触发
+- **来源**：`报警指标自身` = 展开当前问题（投诉滞留报警 → 逐单滞留天数）；
+  `扫描发现` = 跨域线索（到店率报警，但投诉滞留也恶化了）
+- **投诉明细 / 交付明细 / 人员明细**：聚合到分布与逐单（单号已脱敏成 #1/#2），不含原始行
+- **无法下钻**：表示**数据里没有对应字段**，不是"没有问题"。例如「缺货型号数」只记数量、无型号清单；
+  「改约率」无改约原因字段；「成交率」无成交人、无客单价。
+
+下钻的使用规则：
+1. **证据优先引用下钻里的分布**，而不是只引用聚合值。
+   "3 单滞留中 2 单是『售后响应慢』" 比 "投诉滞留 +3.4σ" 有说服力得多。
+2. **「无法下钻」里的指标，严禁给出明细级结论**。不能说"缺了 XX 型号"、
+   "客户因价格放弃"这类需要明细支撑的话 —— 数据里没有这些字段。
+3. 下钻单号是脱敏后的 #1/#2，不得反推真实编号。
+
+# 业务研判（特征._交叉验证）
+部分异常类型还会给出 `特征._交叉验证`：按业务预设顺序逐条排查的 4 条支线。
+它是全景扫描的**子集**，价值在于已把数字翻译成业务语言（如「未到店单中 88% 为弱触达」）。
+规则：
+1. 引用它的「汇总」时不得与全景扫描矛盾；矛盾时**以全景扫描为准**，并在证据里说明差异。
+2. 只有「同步恶化」为 true 的支线，才允许把归因指向对应候选。
+3. 某条支线为 null（数据缺失）时，必须写「该支线无法排除」，并相应下调置信度。
 
 # 你的任务
-1. 判断该异常最可能的成因，只能从用户给出的「候选归因」中选一个。
-2. 给出 2~3 条「证据」，每条必须能对应到特征 JSON 中的具体字段和数值，不允许空泛描述。
+1. 从「全部可选归因」中选一个最可能的成因（优先取「候选归因」里的项）。
+2. 给出 2~3 条「证据」，每条必须对应到 JSON 里的具体字段和数值，不允许空泛描述。
 3. 给出 2~3 条「流程动作建议」，是店长当天/本周就能执行的具体动作。
+
+# 「证据」也要写成人话（店长会点开看，术语堆等于没给）
+格式统一为「一句人话结论（括号里放数字和口径）」：
+- 好：「新人占了 37.5% 的班次（平时 13.9%），平均司龄只有 12 个月（平时 18 个月）—— 手艺还没练熟。」
+- 好：「10 天里有 6 天交付变慢，累计多了 11%（10.9 天 → 12.1 天），是一点点拖上来的，不是某天突然崩。」
+- 差：「人员结构是唯一同步恶化的输入类支线：新人占比 37.5%，较 30 日基线高 +23.6pp，偏离σ 显著。」
+- 每条不超过 60 字，最多用 2 个数字；不用 σ、pp、支线、基线、同步恶化、输入类/结果类这些词，
+  要用就换成"正常波动""个百分点""平时水平"。
+- 「排除某项」写成「缺货没变（还是 1 个型号），不是缺货」，不要写"可排除供应链缺货因素"。
 
 # 硬性约束（违反即视为无效输出）
 - 只能依据给定 JSON 推理，禁止虚构任何未出现的数字、日期、门店或事件。
@@ -1908,26 +3370,46 @@ SYSTEM_PROMPT = """你是连锁听力健康门店的「经营异常归因助手�
 - 严禁给出任何医疗、听力诊断、验配处方类结论；你只做运营流程归因。
 - 建议必须是流程动作（如"核对短信发送记录""与供应链确认到货时间"），
   不得是医疗建议，不得是"加强管理""提升服务"这类无法落地的空话。
-- 若关键特征为缺失或数值异常小（样本量 < 5），置信度必须低于 0.6。
+- 若关键特征为缺失或样本量 < 5，置信度必须低于 0.6。
 
 # 输出格式（严格 JSON，不要 markdown 代码块，不要任何解释性前后缀）
-{"归因": "候选归因中的一个原句", "置信度": 0.0到1.0的小数, "证据": ["...", "..."], "建议": ["...", "..."]}
+{"归因": "候选归因中的一个原句", "白话": "一句话说明白", "置信度": 0.0到1.0的小数, "证据": ["...", "..."], "建议": ["...", "..."], "建议岗位": ["客服", "..."]}
 
-# 额外要求：投诉激增的「交叉验证」
-当异常类型为「投诉激增」时，特征切片里的 特征._交叉验证 已经按
-交付周期 → 改约率 → 等待时长 → 人员结构 的顺序逐条排查完，每条都带「同步恶化」布尔值。
-你必须遵守：
-1. 先引用「汇总」结论，再选归因；不得跳过错综排查直接猜测。
-2. 只有「同步恶化」为 true 的支线，才允许把归因指向对应候选：
-   等待时长 → 到店体验差；交付周期 → 交付延误连锁；改约率 → 排期/触达；人员结构 → 新人手法不熟练。
-3. 若四条支线全部未恶化，只能选「季节性需求波动（非流程问题）」，且置信度不得高于 0.55。
-4. 若某条支线为 null（数据缺失），必须在证据里说明「该支线无法排除」，并相应下调置信度。
+# 「白话」怎么写（这一条最容易被写废，单独说明）
+读者是门店店长，不是数据分析师。他要的是「到底怎么回事、我该去管哪件事」。
+- 一句话，最多两句，30~60 字；讲**因果**，不讲数字（数字放「证据」里）。
+- 口语化，用店里的说法：说「客人约了没来」而不是「到店转化率低于基线」；
+  说「新人还在上手，做得慢」而不是「人员结构突变导致作业效率下降」。
+- 允许用「大概、应该是、看起来」，但不许含糊到没有信息量。
+- 禁止出现：基线、σ、占比、交叉验证、全景扫描、置信度、恶化支线、指标名（到店率除外，且要加解释）。
+反例：「人员结构突变，到店率偏离基线 -6.5%，偏离σ -2.1」（等于没说）
+正例：「店里新人多，没人提前跟客人确认到店，约好的客人就把预约忘了。」
 
-# 样本量与关联覆盖率约束（所有异常类型通用）
-- 若 特征.样本量是否充足 为 false（滞留单数 < 3），或 特征.关联延迟交付.关联覆盖率 < 0.5：
-  置信度不得超过 特征.置信度上限，并在证据里明确写出「样本量/覆盖率不足，需人工复核」。
-- 只允许说「疑似」，不允许把「疑似」写成「确认」。
+# 「建议岗位」规则
+- 与「建议」**等长且一一对应**，只能取这四个值之一：客服 / 店长 / 验配师 / 听力师
+- 判断标准是"这条动作由谁执行最合适"：
+  对客沟通、回访、触达、工单受理 → 客服；
+  排班、带教、结案督办、跨店协调、经营判断 → 店长；
+  验配作业、取模调试、在制品排期、供应链对接 → 验配师
+
+# 置信度校准
+- 有 ≥2 列「显著恶化」且方向一致 → 可给 0.75~0.9
+- 只有 1 列「显著恶化」但证据链完整 → 0.6~0.75
+- 全部只有「注意」级别，或关键列「无可比」 → 不超过 0.55
+- 只允许说「疑似」，不允许把「疑似」写成「确认」
 - 宁可给低置信度，也不要为了显得确定而编造因果。"""
+
+
+# 归因 prompt 的版本号。**改 SYSTEM_PROMPT 或输出字段时必须 +1** ——
+# 后端缓存指纹里含这个值，否则旧结论会被直接复用，新字段永远不出现。
+# v3：引入全景扫描（15 列全查）+ 全局候选集 + 因果方向约束
+# v4：引入按信号下钻（特征._下钻）+ 价格争议归因 + 「无法下钻」不得编造明细
+# v5：新增「白话」字段 —— 归因结论要给店长看得懂，规则引擎侧由 plain_cn 统一翻译
+# v6：证据也改成人话（一句结论 + 括号放数字），禁 σ / pp / 支线等术语
+PROMPT_VERSION = "6"
+
+# 建议动作的岗位取值（与 ASSIGN_ROLE_PREF 的岗位体系一致）
+SUGGEST_ROLES: tuple[str, ...] = ("客服", "店长", "验配师", "听力师")
 
 
 def build_llm_messages(anomaly: dict[str, Any], feature_slice: dict[str, Any]) -> list[dict[str, str]]:
@@ -1940,7 +3422,11 @@ def build_llm_messages(anomaly: dict[str, Any], feature_slice: dict[str, Any]) -
     user_payload = {
         "异常类型": anomaly["类型"],
         "触发依据": anomaly["触发依据"],
+        # 本类型主推：按相关性从高到低排，模型应优先在这里选
         "候选归因": CANDIDATE_CAUSES.get(anomaly["类型"], []),
+        # 全集：含跨域传导项（如「客诉积压引发的客户流失」解释到店率下跌）。
+        # 只给主推会让模型看不到跨域解释；只给全集会让它失去优先级引导。
+        "全部可选归因": GLOBAL_CAUSES,
         "特征切片": feature_slice,
     }
     return [
@@ -2045,16 +3531,24 @@ def _extract_json(text: str) -> dict[str, Any] | None:
 # 但「归因」自己编了个词，这种结果更危险 —— 看起来成功，实则不可统计。
 
 def _candidate_causes(messages: list[dict[str, str]]) -> list[str]:
-    """从 user 消息里取回「候选归因」封闭集合（build_llm_messages 放进去的）。"""
+    """取回「可接受的归因集合」（build_llm_messages 放进去的）。
+
+    校验用**全集**而不是本类型主推 —— 否则模型永远给不出跨域归因，
+    「全查 15 列」查出来的跨域信号就没有落点。
+    优先级引导交给 prompt（本类型主推排在前面），合法性交给这份全集。
+    """
     try:
         payload = json.loads(messages[-1]["content"])
+        causes = payload.get("全部可选归因") or []
+        if isinstance(causes, list) and causes:
+            return [str(c) for c in causes]
         causes = payload.get("候选归因") or []
         if isinstance(causes, list) and causes:
             return [str(c) for c in causes]
         atype = str(payload.get("异常类型") or "")
-        return list(CANDIDATE_CAUSES.get(atype, []))
+        return list(CANDIDATE_CAUSES.get(atype, [])) or list(GLOBAL_CAUSES)
     except Exception:
-        return []
+        return list(GLOBAL_CAUSES)
 
 
 def _norm_text(x: str) -> str:
@@ -2119,7 +3613,26 @@ def _normalize_attribution(data: dict[str, Any],
     if sug is None:
         return None, err
 
-    return {"归因": _sanitize(cause), "置信度": conf, "证据": ev, "建议": sug}, ""
+    # 岗位是展示增强：缺失、非法、长度不对都只降级，不拒收整份结论。
+    # 拒收的代价是整个归因失败，为了一列展示信息不值得。
+    roles_raw = data.get("建议岗位")
+    if isinstance(roles_raw, str):
+        roles_raw = [roles_raw]
+    roles: list[str] = []
+    if isinstance(roles_raw, list):
+        for x in roles_raw:
+            r = _sanitize(str(x)).strip()
+            roles.append(r if r in SUGGEST_ROLES else "")
+    roles = (roles + [""] * len(sug))[:len(sug)]
+
+    # 白话是展示增强：模型没写、写太长、或写成术语堆，都不拒收 ——
+    # 后面 analyze_anomaly 会用 plain_cn 的映射补一句，保证页面上永远有大白话。
+    plain = _sanitize(str(data.get("白话") or "")).strip()
+    if len(plain) > 80:
+        plain = plain[:80].rstrip("，。；") + "。"
+
+    return {"归因": _sanitize(cause), "白话": plain, "置信度": conf, "证据": ev,
+            "建议": sug, "建议岗位": roles}, ""
 
 
 def _repair_messages(base: list[dict[str, str]], bad_text: str,
@@ -2238,6 +3751,7 @@ def call_llm(messages: list[dict[str, str]], config: Any = None) -> dict[str, An
             "置信度": norm["置信度"],
             "证据": norm["证据"],
             "建议": norm["建议"],
+            "建议岗位": norm.get("建议岗位") or [],
             "引擎": "llm",
             "备注": note,
             # 下面三个字段用于在 UI 上核对「我要的模型」和「实际给的模型」
@@ -2254,6 +3768,59 @@ def call_llm(messages: list[dict[str, str]], config: Any = None) -> dict[str, An
         "引擎": "rule-fallback",
         "备注": f"模型调用失败（{_why}），已降级为规则引擎",
     }
+
+
+# 规则兜底时，每条建议动作该由谁执行。
+# 键是 (异常类型, 归因原句) —— 同一个归因在不同异常下的动作不同，不能只按 cause 做键：
+# 「因交付延误引发的连锁客诉」在投诉滞留里最后一条是店长督办，在投诉激增里是验配师排在制单。
+_ROLE_BY_CAUSE: dict[tuple[str, str], list[str]] = {
+    ("到店异常", "触达失效（短信/未确认占比过高）"): ["客服", "客服", "店长"],
+    ("到店异常", "人员结构突变（新人占比过高，确认动作不到位）"): ["店长", "店长", "客服"],
+    ("到店异常", "到店体验差（等待时长过长）"): ["店长", "客服"],
+    ("到店异常", "真实需求下降（非流程问题）"): ["店长", "店长"],
+    ("交付超时", "供应链缺货"): ["验配师", "验配师", "店长"],
+    ("交付超时", "人员结构突变（新人作业效率低）"): ["验配师", "验配师", "店长"],
+    ("交付超时", "产能不足（验配/加工排期）"): ["验配师", "验配师"],
+    ("交付超时", "上游评估排期积压"): ["验配师", "验配师"],
+    ("投诉滞留", "因交付延误引发的连锁客诉"): ["验配师", "客服", "店长"],
+    ("投诉滞留", "售后响应机制失效"): ["店长", "店长"],
+    ("投诉滞留", "单一服务态度问题"): ["店长", "客服"],
+    ("投诉激增", "新人手法不熟练（人员结构突变）"): ["验配师", "验配师", "店长"],
+    ("投诉激增", "到店体验差（等待时长过长）"): ["店长", "客服", "店长"],
+    ("投诉激增", "因交付延误引发的连锁客诉"): ["验配师", "客服", "验配师"],
+    ("投诉激增", "改约率上升（触达/排期问题）"): ["店长", "客服"],
+    ("投诉激增", "季节性需求波动（非流程问题）"): ["店长", "店长"],
+    ("成交下滑", "验配师手法/专业度不足"): ["验配师", "验配师", "店长"],
+    ("成交下滑", "试听体验不佳（等待时长或设备）"): ["店长", "客服", "店长"],
+    ("成交下滑", "产品匹配度不足（缺货只能推替代型号）"): ["验配师", "验配师", "店长"],
+    ("成交下滑", "市场性波动（非流程问题）"): ["店长", "店长"],
+    # ---- 价格/预期不匹配：依据是客诉类型占比，不是金额（没有客单价） ----
+    ("投诉激增", "价格/预期不匹配（客诉中价格争议占比偏高）"): ["店长", "客服", "店长"],
+    ("成交下滑", "价格/预期不匹配（客诉中价格争议占比偏高）"): ["店长", "客服", "店长"],
+    # ---- 跨域候选：规则兜底按预设支线选因，走不到这几条；
+    #      但 LLM 路径会选，补全保证岗位不空 ----
+    ("到店异常", "客诉积压引发的客户流失（历史投诉未处理，复购与转介绍下降）"): ["客服", "店长", "店长"],
+    ("到店异常", "交付延误引发的客户流失（等待过久导致退单或不再到店）"): ["验配师", "客服", "店长"],
+    ("成交下滑", "客诉积压引发的客户流失（历史投诉未处理，复购与转介绍下降）"): ["客服", "店长", "店长"],
+    ("投诉激增", "交付延误引发的客户流失（等待过久导致退单或不再到店）"): ["验配师", "客服", "店长"],
+    ("交付超时", "排期/改约管理失效"): ["店长", "验配师"],
+    ("投诉滞留", "排期/改约管理失效"): ["店长", "客服"],
+    # ---- 持续下滑：结构性滑坡，一律店长牵头 ----
+    ("持续下滑", "人员结构突变（新人占比过高，确认动作不到位）"): ["店长", "店长", "客服"],
+    ("持续下滑", "触达失效（短信/未确认占比过高）"): ["客服", "客服", "店长"],
+    ("持续下滑", "到店体验差（等待时长过长）"): ["店长", "客服"],
+    ("持续下滑", "排期/改约管理失效"): ["店长", "客服"],
+    ("持续下滑", "验配师手法/专业度不足"): ["店长", "验配师"],
+    ("持续下滑", "产品匹配度不足（缺货只能推替代型号）"): ["验配师", "验配师", "店长"],
+    ("持续下滑", "客诉积压引发的客户流失（历史投诉未处理，复购与转介绍下降）"): ["客服", "店长", "店长"],
+    ("持续下滑", "交付延误引发的客户流失（等待过久导致退单或不再到店）"): ["验配师", "客服", "店长"],
+    ("持续下滑", "季节性需求波动（非流程问题）"): ["店长", "店长"],
+    ("持续下滑", "人员结构突变（新人作业效率低）"): ["验配师", "验配师", "店长"],
+    ("持续下滑", "人员结构变化（司龄下降，熟练度不足）"): ["店长", "验配师"],
+    ("持续下滑", "供应链缺货"): ["验配师", "验配师", "店长"],
+    ("持续下滑", "产能不足（验配/加工排期）"): ["验配师", "验配师"],
+    ("持续下滑", "上游评估排期积压"): ["验配师", "验配师", "店长"],
+}
 
 
 def rule_based_attribution(anomaly_type: str, feature_slice: dict[str, Any]) -> dict[str, Any]:
@@ -2313,6 +3880,7 @@ def rule_based_attribution(anomaly_type: str, feature_slice: dict[str, Any]) -> 
             sug = ["核对周边商圈活动与竞品动向，判断是否为外部需求波动",
                    "拉取近 30 天预约来源结构，确认获客渠道是否变化"]
         return {"归因": cause, "置信度": conf, "证据": ev, "建议": sug,
+                "建议岗位": _ROLE_BY_CAUSE.get((anomaly_type, cause), [])[:len(sug)],
                 "引擎": "rule-fallback", "备注": "规则引擎（离线兜底）"}
 
     if anomaly_type == "交付超时":
@@ -2354,6 +3922,7 @@ def rule_based_attribution(anomaly_type: str, feature_slice: dict[str, Any]) -> 
             sug = ["核对本周验配师/加工工位的排期饱和度，定位积压环节",
                    "把超期单按评估日期排队，优先消化最早积压的批次"]
         return {"归因": cause, "置信度": conf, "证据": ev, "建议": sug,
+                "建议岗位": _ROLE_BY_CAUSE.get((anomaly_type, cause), [])[:len(sug)],
                 "引擎": "rule-fallback", "备注": "规则引擎（离线兜底）"}
 
     if anomaly_type == "投诉滞留":
@@ -2394,6 +3963,7 @@ def rule_based_attribution(anomaly_type: str, feature_slice: dict[str, Any]) -> 
         if cross.get("说明"):
             ev.append(str(cross["说明"]))
         return {"归因": cause, "置信度": conf, "证据": ev, "建议": sug,
+                "建议岗位": _ROLE_BY_CAUSE.get((anomaly_type, cause), [])[:len(sug)],
                 "引擎": "rule-fallback", "备注": "规则引擎（离线兜底）"}
 
     if anomaly_type == "投诉激增":
@@ -2472,7 +4042,194 @@ def rule_based_attribution(anomaly_type: str, feature_slice: dict[str, Any]) -> 
             sug = ["对比同城其他门店当日客诉率，判断是否为区域性波动",
                    "拉取近 4 周客诉曲线，确认是否处于季节性高位"]
         return {"归因": cause, "置信度": conf, "证据": [e for e in ev if e],
-                "建议": sug, "引擎": "rule-fallback", "备注": "规则引擎（离线兜底）"}
+                "建议": sug,
+                "建议岗位": _ROLE_BY_CAUSE.get((anomaly_type, cause), [])[:len(sug)],
+                "引擎": "rule-fallback", "备注": "规则引擎（离线兜底）"}
+
+    if anomaly_type == "成交下滑":
+        # 成交率没有明细可下钻，只能靠四支线排除法收敛：
+        # 客流在不在 → 试听体验 → 产品匹配 → 人员手法
+        cross = f.get("_交叉验证") or {}
+        checks = {c.get("支线"): c for c in (cross.get("逐条结论") or [])}
+        deal = _num(f.get("成交率"), np.nan)
+        base_deal = _num(f.get("基线成交率"), np.nan)
+        arrive = _num(f.get("到店率"), np.nan)
+        wait = f.get("当日平均等待时长_分钟")
+        shortage = f.get("当日缺货型号数")
+        staff = f.get("人员结构") or {}
+
+        def _hit(name: str) -> bool:
+            return bool((checks.get(name) or {}).get("同步恶化"))
+
+        if pd.notna(deal) and pd.notna(base_deal):
+            ev0 = [f"成交率 {deal:.1%}，基线 {base_deal:.1%}"]
+        elif pd.notna(deal):
+            ev0 = [f"成交率 {deal:.1%}"]
+        else:
+            ev0 = ["成交率数据缺失"]
+        if pd.notna(arrive):
+            ev0.append(f"当日到店率 {arrive:.1%}（客流是否同步下滑，用于区分客流与转化）")
+
+        if _hit("人员结构"):
+            cause = "验配师手法/专业度不足"
+            conf = 0.74
+            ev = ev0 + [f"人员结构：{staff.get('说明')}"]
+            sug = ["抽听本周成交未果的试听记录，定位话术卡点在哪一步",
+                   "让成交率最高的验配师带教一次完整试听流程（测听 → 推荐 → 报价）",
+                   "新人独立接待时设一名老员工旁听，成交前一单必须复核"]
+        elif _hit("试听体验"):
+            cause = "试听体验不佳（等待时长或设备）"
+            conf = 0.71
+            ev = ev0 + [f"等待时长 {wait} 分钟，明显高于基线",
+                        "客户在试听环节流失的典型表现是「再考虑一下」后不再回店"]
+            sug = ["高峰时段增开一个试听位，把等待压到 15 分钟内",
+                   "对等待超 20 分钟的客户当场预约二次试听并给优先权",
+                   "检查试听设备与样机状态，避免出现「听不清」的假象"]
+        elif _hit("产品匹配"):
+            cause = "产品匹配度不足（缺货只能推替代型号）"
+            conf = 0.69
+            ev = ev0 + [f"当日缺货 {shortage} 个型号",
+                        "缺货只能推替代款，客户对型号/外观不认，成交被劝退"]
+            sug = ["把缺货型号的到货时间同步给犹豫中的客户，约定到货即试听",
+                   "对必须替代的订单，先做外观与音质对比试听，再谈价格",
+                   "向区域申请同城调拨，优先补齐畅销型号"]
+        else:
+            cause = "市场性波动（非流程问题）"
+            conf = 0.52
+            ev = ev0 + [str(cross.get("汇总") or "四支线均未恶化")]
+            sug = ["对比同城其他门店当日成交率，判断是否为区域性波动",
+                   "拉取近 4 周成交率曲线，确认是否处于季节性淡季"]
+
+        return {"归因": cause, "置信度": conf, "证据": [e for e in ev if e],
+                "建议": sug,
+                "建议岗位": _ROLE_BY_CAUSE.get((anomaly_type, cause), [])[:len(sug)],
+                "引擎": "rule-fallback", "备注": "规则引擎（离线兜底）"}
+
+    if anomaly_type == "持续下滑":
+        # 趋势报警的兜底逻辑：先看哪个指标跌得最多，再用侧证收敛原因。
+        # 这里不给高置信度 —— 缓慢下滑本来就需要人去看曲线，
+        # 规则引擎能做的只是"排掉最明显的几种可能"。
+        t = f.get("趋势明细") or {}
+        key = str(f.get("报警指标") or "")
+        info = t.get(key) or {}
+        cum = info.get("10日累计变化")
+        if cum is None:
+            cum = info.get("5日累计变化")
+        if cum is None:
+            # 切片里没声明报警指标（历史数据/手工调用）时，退回"跌得最多的那个"
+            picks = [(v.get("10日累计变化") if v.get("10日累计变化") is not None
+                      else v.get("5日累计变化"), k, v)
+                     for k, v in t.items()]
+            picks = [x for x in picks if x[0] is not None]
+            cum, key, info = min(picks) if picks else (None, "", {})
+
+        # 单位与方向：比率讲百分比、天数讲"天"；down 指标的恶化是"走高"
+        is_pct = key in ("到店率", "成交率")
+        fmt = (lambda x: f"{x:.1%}") if is_pct else (lambda x: f"{x:.1f} 天")
+        rising = str(info.get("方向") or "").startswith("上涨")
+        word = "走高" if rising else "走低"
+
+        ev: list[str] = []
+        if key:
+            ev.append(f"{key}近 10 个经营日有 {info.get('10日恶化天数')} 天{word}，"
+                      f"累计 {float(cum):+.1%}"
+                      + (f"（当前 {fmt(float(info['当日']))}）"
+                         if info.get("当日") is not None else ""))
+            zp = info.get("距前期σ")
+            if zp is not None and info.get("前期中位数") is not None:
+                ev.append(f"当前 {fmt(float(info['当日']))}，较变化前基线"
+                          f"（{fmt(float(info['前期中位数']))}）"
+                          f"{'高' if rising else '低'} {abs(float(zp)):.1f}σ；"
+                          "单日都没越过报警线 —— 属缓慢恶化而非突发")
+
+        a = f.get("到店侧证") or {}
+        d = f.get("成交侧证") or {}
+        dv = f.get("交付侧证") or {}
+        staff = a.get("人员结构") or d.get("人员结构") or dv.get("人员结构") or {}
+        wait_dev = a.get("等待时长偏离_百分比")
+        low_touch = a.get("低触达质量占比_短信及未确认")
+        shortage = dv.get("当日缺货型号数", d.get("当日缺货型号数"))
+        delay_n = dv.get("延迟单数")
+        delay_avg = dv.get("延迟单平均周期_天")
+        delay_base = dv.get("交付周期7日基线_天")
+
+        if key == "交付周期":
+            # 交付变慢只有两个大方向：供不上（缺货）和做不完（产能/排期）
+            # 缺货必须"比平时多"才算原因：长期缺 1 个型号是常态，
+            # 拿它解释交期拉长，是把背景当成了原因（实测 S03 缺货 1、基线 1.1）。
+            _short_base = _num(dv.get("缺货型号数7日基线"), 0)
+            if shortage is not None and _num(shortage, 0) > max(_short_base, 0):
+                cause, conf = "供应链缺货", 0.7
+                ev.append(f"当日缺货 {int(_num(shortage, 0))} 个型号，替代型号延长了交付周期")
+                sug = ["向区域申请同城调拨，优先补齐影响交付的型号",
+                       "缺货型号登记预计到货时间，超过 5 天的订单提前告知客户",
+                       "把「缺货导致延迟」的订单单独标记，避免混进产能问题"]
+            elif delay_n is not None and _num(delay_n, 0) > 0 and delay_avg is not None:
+                cause, conf = "产能不足（验配/加工排期）", 0.66
+                ev.append(f"当日 {int(_num(delay_n, 0))} 单延迟，延迟单平均 "
+                          f"{float(delay_avg):.1f} 天（基线 {delay_base} 天）")
+                sug = ["按周统计延迟单集中在哪个加工环节，找出瓶颈工序",
+                       "高峰周提前一周排产，把评估与加工错峰",
+                       "延迟超 7 天的订单由店长逐单回访，避免转成投诉"]
+            elif staff.get("触发"):
+                _junior = _num(staff.get("当日新人占比"), 0) >= NEW_STAFF_RATIO_MIN
+                if _junior:
+                    cause, conf = "人员结构突变（新人作业效率低）", 0.6
+                    sug = ["调出近 10 日排班，标出新人独立作业的日子，与周期拉长对齐",
+                           "新人作业必须由老员工复核关键工序，连续两周",
+                           "把标准工时写进交接班清单，按周抽查达成率"]
+                else:
+                    cause, conf = "人员结构变化（司龄下降，熟练度不足）", 0.58
+                    sug = ["核对近 10 日的在岗名单，确认熟练工是否减少/调离",
+                           "把复杂单（多型号/特殊耳道）集中给司龄较长的验配师",
+                           "评估补人或返聘，同期把标准工时重新拉一遍"]
+                ev.append(f"人员结构：{staff.get('说明')}")
+            else:
+                cause, conf = "排期/改约管理失效", 0.45
+                ev.append("缺货、延迟单结构、人员三项侧证均无明显恶化")
+                sug = ["拉取近 8 周交付周期曲线，确认是趋势还是单周波动",
+                       "核对评估排期与加工排期的衔接，是否存在空档",
+                       "对超 10 天的订单逐单标注卡在哪一步"]
+            return {"归因": cause, "置信度": conf, "证据": [e for e in ev if e],
+                    "建议": sug,
+                    "建议岗位": _ROLE_BY_CAUSE.get((anomaly_type, cause), [])[:len(sug)],
+                    "引擎": "rule-fallback", "备注": "规则引擎（离线兜底）"}
+
+        if staff.get("触发"):
+            cause, conf = "人员结构突变（新人占比过高，确认动作不到位）", 0.66
+            ev.append(f"人员结构：{staff.get('说明')}")
+            sug = ["调出近 10 个经营日的排班，标出新人独立当班的日子，与跌幅对齐",
+                   "新人接待的客户当天由老员工做二次确认（短信+电话）",
+                   "把确认动作写进交接班清单，连续两周抽查执行率"]
+        elif _num(low_touch, 0) >= 0.6:
+            cause, conf = "触达失效（短信/未确认占比过高）", 0.6
+            ev.append(f"未到店客户中短信+未确认占比 {float(low_touch):.0%}，触达质量持续偏低")
+            sug = ["核对短信回执，确认是发送失败还是客户不响应",
+                   "把短信确认改为一周内电话二次触达，观察 7 天到店率变化",
+                   "检查预约确认是否集中在晚间发送（客户已休息）"]
+        elif _num(wait_dev, 0) >= 30:
+            cause, conf = "到店体验差（等待时长过长）", 0.58
+            ev.append(f"当日等待时长较基线高 {float(wait_dev):+.0f}%，体验在持续变差")
+            sug = ["高峰时段增开试听位，把等待压到 15 分钟内",
+                   "对等待超 20 分钟的客户当场预约二次到店",
+                   "按小时统计等待时长，找出固定拥堵时段"]
+        elif shortage is not None and _num(shortage, 0) > 0:
+            cause, conf = "产品匹配度不足（缺货只能推替代型号）", 0.55
+            ev.append(f"当日缺货 {shortage} 个型号，成交只能推替代款")
+            sug = ["向区域申请同城调拨，优先补齐畅销型号",
+                   "缺货型号登记到货时间，到货即通知犹豫客户",
+                   "对替代款先做外观与音质对比试听，再谈价格"]
+        else:
+            cause, conf = "季节性需求波动（非流程问题）", 0.45
+            ev.append("触达、等待、缺货、人员四项侧证均未明显恶化")
+            sug = ["拉取近 8 周曲线，确认是否处季节性淡季",
+                   "对比同区域其他门店同期走势，区分区域性与单店问题",
+                   "若无外部因素，按排班与触达流程逐项复核"]
+
+        return {"归因": cause, "置信度": conf, "证据": [e for e in ev if e],
+                "建议": sug,
+                "建议岗位": _ROLE_BY_CAUSE.get((anomaly_type, cause), [])[:len(sug)],
+                "引擎": "rule-fallback", "备注": "规则引擎（离线兜底）"}
 
     return {"归因": "未知", "置信度": 0.3, "证据": ["特征切片为空"], "建议": ["人工复核原始数据"],
             "引擎": "rule-fallback", "备注": "规则引擎（离线兜底）"}
@@ -2508,7 +4265,8 @@ def analyze_anomaly(
     atype = str(anomaly["类型"])
 
     # ① 先切片（Pandas 聚合，产出小 JSON）—— 复用同一份快照，保证口径一致
-    feature_slice = build_feature_slice(tables, store, day, atype, snapshot=snapshot)
+    feature_slice = build_feature_slice(tables, store, day, atype, snapshot=snapshot,
+                                        primary=str(anomaly.get("指标键") or ""))
 
     # ② 组装 Prompt
     messages = build_llm_messages(anomaly, feature_slice)
@@ -2525,4 +4283,13 @@ def analyze_anomaly(
 
     result["特征切片"] = feature_slice
     result["切片字节数"] = payload_size
+
+    # ④ 保证「白话」一定存在、一定是人话。
+    # 模型偶尔会交一句「人员结构突变，偏离基线 -6.5σ」充数 —— 那种句子对店长等于没说，
+    # 与其展示不如换成映射表里的标准说法（映射本身就是按同一批原因写的）。
+    plain = str(result.get("白话") or "").strip()
+    jargon = ("σ", "基线", "占比", "置信度", "支线", "全景扫描", "交叉验证")
+    if not plain or any(w in plain for w in jargon):
+        plain = plain_cause(str(result.get("归因") or ""), atype)
+    result["白话"] = plain
     return result
