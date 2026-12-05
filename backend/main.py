@@ -2283,28 +2283,52 @@ def jobs_status(user: dict = Depends(current_user)) -> dict:
     在此之前页面只有群配置，看着像配好了就一定在发。
     """
     from backend import scheduler
-    return _clean(scheduler.status())
+    data = _clean(scheduler.status())
+    # 店长只看到自己门店的开关与发送记录，别店的明细不外泄
+    if user["role"] == "store_manager":
+        mine = str(user.get("store_id") or "").upper()
+        data["push_stores"] = [mine] if mine in (data.get("push_stores") or []) else []
+        data["flags"] = {k: v for k, v in (data.get("flags") or {}).items()
+                         if str(k).startswith(mine + "|")}
+    # 前端按这个决定渲染哪几家店的开关，不依赖前端缓存的身份
+    data["can_edit"] = user["role"] in ("hq", "general_manager", "store_manager")
+    data["my_store"] = str(user.get("store_id") or "").upper()
+    return data
 
 
 class JobFlagIn(BaseModel):
     key: str = Field(min_length=1, max_length=16)
     enabled: bool
+    store_id: str = Field(min_length=1, max_length=8)
 
 
 @app.post("/api/jobs/flag")
 def jobs_set_flag(body: JobFlagIn, user: dict = Depends(current_user)) -> dict:
-    """开关晨报 / 催办 / 高危。只允许总部改 —— 推送范围影响所有门店。"""
-    if user["role"] != "hq":
-        raise HTTPException(status_code=403, detail="只有总部角色可以修改推送开关")
+    """开关某门店的晨报 / 催办 / 高危。
+
+    权限边界跟数据边界一致：店长只能改自己店，总部能改所有已接管门店。
+    绝不接受空 store_id —— 那会写成全局开关，S01 关掉连带停掉 S02。
+    """
     from backend import scheduler
+    store = str(body.store_id or "").strip().upper()
+    role = str(user.get("role") or "")
+    mine = str(user.get("store_id") or "").upper()
+    allowed = set(scheduler._push_stores())
+    if role == "store_manager":
+        if not mine or store != mine:
+            raise HTTPException(status_code=403, detail="店长只能修改自己门店的推送开关")
+    elif role not in ("hq", "general_manager"):
+        raise HTTPException(status_code=403, detail="没有修改推送开关的权限")
+    if store not in allowed:
+        raise HTTPException(status_code=403, detail=f"{store} 未接入群推送，无需设置开关")
     try:
-        flags = scheduler.set_flag(body.key, body.enabled,
+        flags = scheduler.set_flag(body.key, body.enabled, store,
                                    operator=str(user.get("email") or ""))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    return {"ok": True, "flags": flags,
+    return {"ok": True, "store_id": store, "flags": flags,
             "msg": f'已{"开启" if body.enabled else "关闭"}'
-                   f'{scheduler.JOBS[body.key][0]}推送'}
+                   f'{store} 的{scheduler.JOBS[body.key][0]}推送'}
 
 
 @app.put("/api/llm/config")

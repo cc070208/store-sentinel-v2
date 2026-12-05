@@ -226,6 +226,7 @@ if _DEMO_IDENTITY:
         "region@local": "区域经理（区域经理）",
         "audit@local": "审计（审计）",
         "s01@local": "S01 店长（店长）",
+        "s02@local": "S02 店长（店长）",
         "s03@local": "S03 店长（店长）",
     })
 
@@ -2163,84 +2164,100 @@ def page_oa() -> None:
             st.caption("这些门店的数据只在 Web 端可见，不会推送到任何群；"
                        "要接管，给它建群机器人后把地址加进 SENTINEL_FEISHU_WEBHOOKS。")
 
-        # ---- 定时推送：状态 + 开关 ----
+        # ---- 定时推送：状态 + 每店独立开关 ----
         # 店长问"服务器到底会不会往我群里发"，光看群绑定答不上来：
         # 配置齐全 ≠ 真的在发。所以运行状态、上次发送时间、开关都摆在一起。
-        _sec("定时推送", "服务器在跑才发；关掉只影响群消息，页面数据照常")
+        # 开关按门店隔离：S01 关掉不影响 S02，避免重蹈串群覆辙。
+        _sec("定时推送", "每家店各自开关，默认全关；关掉只影响群消息，页面数据照常")
         js, jerr = _guard(api.get_jobs_status)
         if jerr:
             st.caption(f"读不到调度状态：{jerr}")
         else:
             js = js or {}
             running = bool(js.get("running"))
-            can_edit = str((who or {}).get("role") or "") == "hq"
-            dot = "#1F7A3D" if running else "#B54708"
-            state_txt = ("调度器运行中" if running
-                         else ("调度器已停止（环境总闸关闭）" if not js.get("env_gate")
-                               else "调度器未启动"))
-            sent_today = ("今天的晨报已发" if js.get("daily_sent_today")
-                          else "今天的晨报还没发")
-            st.markdown(
-                f'<div style="display:flex;gap:18px;align-items:center;flex-wrap:wrap;'
-                f'font-size:13px;line-height:1.8;padding:2px 0 6px;">'
-                f'<span><span style="display:inline-block;width:8px;height:8px;'
-                f'border-radius:50%;background:{dot};margin-right:6px;"></span>'
-                f'<b>{state_txt}</b></span>'
-                f'<span style="color:#7A8494;">晨报时间 <b style="color:#1B2430;">'
-                f'{js.get("daily_at") or "08:30"}</b></span>'
-                f'<span style="color:#7A8494;">{sent_today}</span>'
-                f'<span style="color:#7A8494;">推送门店 <b style="color:#1B2430;">'
-                f'{"、".join(js.get("push_stores") or []) or "—"}</b></span>'
-                f'</div>', unsafe_allow_html=True)
+            can_edit = bool(js.get("can_edit"))
+            my_store = str(js.get("my_store") or "")
+            all_stores = list(js.get("push_stores") or [])
+            # 店长锁定本店；总部可以切门店查看（不提供"全部"这个概念）
+            stores = [my_store] if my_store else all_stores
+            if not stores:
+                st.caption("当前账号没有接管的门店，无需设置推送。")
+            else:
+                pick = stores[0]
+                if len(stores) > 1:
+                    pick = st.segmented_control(
+                        "查看门店", stores, default=stores[0],
+                        key="jobstore_pick")
+                    pick = pick or stores[0]
 
-            jobs_meta = [
-                ("daily", "晨报", f'每天 {js.get("daily_at") or "08:30"}',
-                 "汇总昨天经营数据，每店一条"),
-                ("urge", "超时催办", "每 10 分钟扫一次",
-                 "已指派超过 SLA 未收口，回原群催一次"),
-                ("high", "高危告警", "每 30 分钟扫一次",
-                 "只推「高」级别新卡，每店每轮最多 1 条"),
-            ]
-            flags = js.get("flags") or {}
-            last = js.get("last") or {}
-            info = js.get("last_info") or {}
+                dot = "#1F7A3D" if running else "#B54708"
+                state_txt = ("调度器运行中" if running
+                             else ("调度器已停止（环境总闸关闭）" if not js.get("env_gate")
+                                   else "调度器未启动"))
+                st.markdown(
+                    f'<div style="display:flex;gap:18px;align-items:center;flex-wrap:wrap;'
+                    f'font-size:13px;line-height:1.8;padding:2px 0 6px;">'
+                    f'<span><span style="display:inline-block;width:8px;height:8px;'
+                    f'border-radius:50%;background:{dot};margin-right:6px;"></span>'
+                    f'<b>{state_txt}</b></span>'
+                    f'<span style="color:#7A8494;">晨报时间 <b style="color:#1B2430;">'
+                    f'{js.get("daily_at") or "08:30"}</b></span>'
+                    f'<span style="color:#7A8494;">当前门店 <b style="color:#1B2430;">'
+                    f'{pick}</b></span>'
+                    f'</div>', unsafe_allow_html=True)
 
-            def _toggle_job(key: str) -> None:
-                val = bool(st.session_state.get(f"jobflag_{key}"))
-                label = {"daily": "晨报", "urge": "超时催办",
-                         "high": "高危告警"}.get(key, key)
-                try:
-                    api.set_job_flag(key, val)
-                    st.session_state["flash"] = (
-                        "success", f'{label}推送已{"开启" if val else "关闭"}')
-                except Exception as exc:      # noqa: BLE001 页面不炸
-                    st.session_state["flash"] = ("error", str(exc))
+                jobs_meta = [
+                    ("daily", "晨报", f'每天 {js.get("daily_at") or "08:30"}',
+                     "汇总昨天经营数据，每店一条"),
+                    ("urge", "超时催办", "每 10 分钟扫一次",
+                     "已指派超过 SLA 未收口，回原群催一次"),
+                    ("high", "高危告警", "每 30 分钟扫一次",
+                     "只推「高」级别新卡，每店每轮最多 1 条"),
+                ]
+                flags = js.get("flags") or {}
+                last = js.get("last") or {}
+                info = js.get("last_info") or {}
 
-            cols = st.columns(3)
-            for col, (key, name, when, why) in zip(cols, jobs_meta):
-                with col:
-                    on = bool(flags.get(key, True))
-                    st.session_state.setdefault(f"jobflag_{key}", on)
-                    st.toggle(name, key=f"jobflag_{key}",
-                              # 开关是"意图设置"，哪怕本地环境总闸关着也要能预设；
-                              # 否则调试机上永远灰着，没法提前关掉明早的推送。
-                              disabled=not can_edit,
-                              on_change=_toggle_job, args=(key,),
-                              help=why)
-                    tail = (f'上次 {_short_ts(last.get(key))}'
-                            if last.get(key) else "本次部署后还没跑过")
-                    cnt = info.get(key) or {}
-                    if cnt.get("done") is not None:
-                        tail += f' · 发 {cnt.get("done")} 条'
-                        if cnt.get("failed"):
-                            tail += f'、失败 {cnt["failed"]}'
-                    elif cnt.get("sent") is not None:
-                        tail += f' · 发 {cnt.get("sent")} 条'
-                    st.caption(when + "　" + tail)
-            if not can_edit:
-                st.caption("开关只对总部角色开放：推送范围影响所有门店。")
-            elif not running:
-                st.caption("当前调度器没在跑，改动会先记下来，等服务启动后生效。")
+                def _toggle_job(key: str, store: str) -> None:
+                    val = bool(st.session_state.get(f"jobflag_{store}_{key}"))
+                    label = {"daily": "晨报", "urge": "超时催办",
+                             "high": "高危告警"}.get(key, key)
+                    try:
+                        api.set_job_flag(key, val, store)
+                        st.session_state["flash"] = (
+                            "success", f'{store} 的{label}推送已'
+                                       f'{"开启" if val else "关闭"}')
+                    except Exception as exc:      # noqa: BLE001 页面不炸
+                        st.session_state["flash"] = ("error", str(exc))
+
+                cols = st.columns(3)
+                for col, (key, name, when, why) in zip(cols, jobs_meta):
+                    with col:
+                        on = bool(flags.get(f"{pick}|{key}", False))
+                        ck = f"jobflag_{pick}_{key}"
+                        # 切门店时同步开关显示，不沿用上一家店的状态
+                        if st.session_state.get(f"{ck}_store") != pick:
+                            st.session_state[ck] = on
+                            st.session_state[f"{ck}_store"] = pick
+                        st.toggle(name, key=ck,
+                                  # 开关是"意图设置"，环境总闸关着也能预先设好
+                                  disabled=not can_edit,
+                                  on_change=_toggle_job, args=(key, pick),
+                                  help=why)
+                        tail = (f'上次 {_short_ts(last.get(key))}'
+                                if last.get(key) else "本次部署后还没跑过")
+                        cnt = info.get(key) or {}
+                        if cnt.get("done") is not None:
+                            tail += f' · 发 {cnt.get("done")} 条'
+                            if cnt.get("failed"):
+                                tail += f'、失败 {cnt["failed"]}'
+                        elif cnt.get("sent") is not None:
+                            tail += f' · 发 {cnt.get("sent")} 条'
+                        st.caption(when + "　" + tail)
+                if not can_edit:
+                    st.caption("只有店长和总部可以设置推送开关。")
+                elif not running:
+                    st.caption("当前调度器没在跑，改动会先记下来，等服务启动后生效。")
 
         # 逐群测试：每个群单独发一张，确认"哪个尾号是哪个群"
         groups = (fs_st or {}).get("groups") or []
