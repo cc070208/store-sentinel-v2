@@ -612,7 +612,14 @@ def _build_snapshot(store: str, day: str | None, lookback: int) -> dict:
             "rule_code": a.get("规则编号"),
             "metric_key": a.get("指标键"),
             "reason": a.get("触发依据"),
-            "title": f"{a.get('类型')}（{a.get('严重度')}）",
+            # 「持续下滑」必须带指标名 —— 只写这四个字，店长不知道是谁在跌。
+            # 只改展示用的 type/title，规则编号与指标键保持原样（归因候选按它们索引）。
+            "type": (f"{a.get('指标键')}{a.get('类型')}"
+                     if str(a.get("规则编号")) == "R-06" and a.get("指标键")
+                     else a.get("类型")),
+            "title": (f"{a.get('指标键')}{a.get('类型')}（{a.get('严重度')}）"
+                      if str(a.get("规则编号")) == "R-06" and a.get("指标键")
+                      else f"{a.get('类型')}（{a.get('严重度')}）"),
             "value": m.get("value"), "unit": m.get("unit", ""),
             "baseline": m.get("baseline"),
             "delta": m.get("delta"), "delta_pct": m.get("delta_pct"), "z": m.get("z"),
