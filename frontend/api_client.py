@@ -445,6 +445,11 @@ def get_jobs_status() -> dict:
     return _call("GET", "/api/jobs/status")
 
 
-def set_job_flag(key: str, enabled: bool) -> dict:
-    """开/关某一类推送（daily / urge / high）。仅总部可改。"""
-    return _call("POST", "/api/jobs/flag", payload={"key": key, "enabled": enabled})
+def set_job_flag(key: str, enabled: bool, store_id: str) -> dict:
+    """开/关某门店的一类推送（daily / urge / high）。
+
+    店长只能传自己店；总部可传任一已接管门店。store_id 必填 —— 全局开关
+    会让一家店的设置影响另一家，这个口子不能留。
+    """
+    return _call("POST", "/api/jobs/flag",
+                 payload={"key": key, "enabled": enabled, "store_id": store_id})

@@ -90,8 +90,34 @@ def _add_missing_columns() -> None:
                     conn.exec_driver_sql(f'ALTER TABLE "{table}" ADD COLUMN {col} {decl}')
 
 
+def _migrate_job_flag() -> None:
+    """开关表从「全局单键」升级到「门店 × 任务」。
+
+    老表主键只有 key，加列也救不了（一个门店关掉会停掉所有人）。
+    检测 store_id 不在主键里就重建；重建后表为空 = 全部默认关闭，
+    正好符合"新功能上线不主动打扰门店"的要求。
+    """
+    with engine.begin() as conn:
+        exists = conn.execute(text(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='t_job_flag'"
+        )).scalar()
+        if not exists:
+            return
+        cols = list(conn.exec_driver_sql('PRAGMA table_info("t_job_flag")'))
+        pk = {r[1] for r in cols if r[5]}          # r[5] = pk 序号
+        if "store_id" in pk:
+            return
+        conn.exec_driver_sql('DROP TABLE "t_job_flag"')
+        conn.exec_driver_sql(
+            'CREATE TABLE "t_job_flag" ('
+            'key VARCHAR(16) NOT NULL, store_id VARCHAR(8) NOT NULL, '
+            'enabled INTEGER, updated_at VARCHAR(19), updated_by VARCHAR(64), '
+            'PRIMARY KEY (key, store_id))')
+        print("[init_db] t_job_flag 已升级为门店维度，开关默认全部关闭", flush=True)
+
+
 def _seed_employees() -> None:
-    """身份表为空时给一套能演示的角色。上线换成 SSO 同步。"""
+    """身份表缺谁补谁（幂等）。上线换成 SSO 同步。"""
     from shared.models import Employee
 
     rows = [
@@ -99,22 +125,26 @@ def _seed_employees() -> None:
         ("region@local", "区域经理", "regional", None),
         ("audit@local", "审计", "auditor", None),
         ("s01@local", "S01 店长", "store_manager", "S01"),
+        ("s02@local", "S02 店长", "store_manager", "S02"),
         ("s03@local", "S03 店长", "store_manager", "S03"),
     ]
     with SessionLocal() as db:
-        if db.scalar(select(func.count()).select_from(Employee)):
-            return
-        db.add_all([Employee(email=e, name=n, role=r, store_id=s, active=1)
-                    for e, n, r, s in rows])
-        db.commit()
+        have = {r[0] for r in db.execute(select(Employee.email)).all()}
+        new = [Employee(email=e, name=n, role=r, store_id=s, active=1)
+               for e, n, r, s in rows if e not in have]
+        if new:
+            db.add_all(new)
+            db.commit()
+            print(f"[init_db] 补充账号：{'、'.join(x.email for x in new)}", flush=True)
 
 
 def init_db() -> int:
-    """建表 → 补列 → 播身份。模型在 shared.models 里，延迟导入避免循环依赖。"""
+    """建表 → 补列 → 升级开关表 → 播身份。模型延迟导入避免循环依赖。"""
     import shared.models  # noqa: F401  注册所有表到 Base.metadata
 
     Base.metadata.create_all(bind=engine)
     _add_missing_columns()
+    _migrate_job_flag()
     _seed_employees()
     with engine.begin() as conn:
         conn.execute(text('DROP TABLE IF EXISTS "anomalies"'))   # 阶段一脚手架表
