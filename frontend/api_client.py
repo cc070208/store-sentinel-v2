@@ -438,3 +438,13 @@ def send_feishu_test_card(chat_id: str = "", anomaly_id: str = "",
                  payload={"chat_id": chat_id, "alias": alias,
                           "anomaly_id": anomaly_id,
                           "store_id": store_id, "biz_date": biz_date})
+
+
+def get_jobs_status() -> dict:
+    """定时推送状态：调度器是否在跑、开关状态、上次发送时间。"""
+    return _call("GET", "/api/jobs/status")
+
+
+def set_job_flag(key: str, enabled: bool) -> dict:
+    """开/关某一类推送（daily / urge / high）。仅总部可改。"""
+    return _call("POST", "/api/jobs/flag", payload={"key": key, "enabled": enabled})

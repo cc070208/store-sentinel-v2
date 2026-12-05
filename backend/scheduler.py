@@ -43,6 +43,86 @@ def _flag(name: str, default: str = "true") -> bool:
     return (os.getenv(name) or default).strip().lower() not in ("0", "false", "no")
 
 
+# 三个任务：key → (中文名, 环境变量总闸, 默认值)
+JOBS: dict[str, tuple[str, str, bool]] = {
+    "daily": ("晨报", "SENTINEL_DAILY_PUSH", True),
+    "urge": ("超时催办", "SENTINEL_URGE", True),
+    "high": ("高危告警", "SENTINEL_HIGH_ALERT", True),
+}
+
+
+def db_flags() -> dict[str, bool]:
+    """页面开关（存库）。读不到就当全部开启 —— 宁可多推，也不要悄悄停掉。"""
+    from sqlalchemy import text
+    from backend.main import engine as _engine
+
+    out = {k: v[2] for k, v in JOBS.items()}
+    try:
+        with _engine.connect() as conn:
+            for key, enabled in conn.execute(text(
+                    "SELECT key, enabled FROM t_job_flag")).fetchall():
+                if str(key) in out:
+                    out[str(key)] = bool(enabled)
+    except Exception:
+        pass
+    return out
+
+
+def set_flag(key: str, enabled: bool, operator: str = "") -> dict[str, bool]:
+    """写页面开关。表由 init_db 建好，这里只 upsert 一行。"""
+    from sqlalchemy import text
+    from backend.main import engine as _engine
+
+    if key not in JOBS:
+        raise ValueError(f"未知任务：{key}")
+    now = datetime.now().isoformat(timespec="seconds")
+    with _engine.begin() as conn:
+        conn.execute(text(
+            "INSERT INTO t_job_flag (key, enabled, updated_at, updated_by) "
+            "VALUES (:k, :e, :t, :o) "
+            "ON CONFLICT(key) DO UPDATE SET enabled=:e, updated_at=:t, updated_by=:o"),
+            {"k": key, "e": 1 if enabled else 0, "t": now, "o": operator})
+    return db_flags()
+
+
+def _enabled(key: str) -> bool:
+    """实际是否执行：环境总闸 ∧ 页面开关。环境闸关掉（如本地 SENTINEL_JOBS=false）直接不出。"""
+    _, env_name, default = JOBS[key]
+    env_on = _flag(env_name, "true" if default else "false")
+    return env_on and db_flags().get(key, default)
+
+
+def _mark(key: str, info: dict | None = None) -> None:
+    """记下"上次真的跑过"，供页面显示；没有时间戳，店长就只能猜。"""
+    state = _load()
+    last = state.setdefault("last", {})
+    last[key] = datetime.now().isoformat(timespec="seconds")
+    if info:
+        state.setdefault("last_info", {})[key] = info
+    _save(state)
+
+
+def status() -> dict:
+    """调度器状态：给页面用。全部取运行时真值，不做缓存。"""
+    state = _load()
+    flags = db_flags()
+    last = state.get("last") or {}
+    info = state.get("last_info") or {}
+    env_gate = _flag("SENTINEL_JOBS")
+    return {
+        "running": bool(_started and env_gate),
+        "env_gate": env_gate,
+        "daily_at": (os.getenv("SENTINEL_DAILY_AT") or "08:30").strip(),
+        "push_stores": _push_stores(),
+        "flags": flags,
+        "env_flags": {k: _flag(v[1]) for k, v in JOBS.items()},
+        "last": last,
+        "last_info": info,
+        "daily_sent_today": bool((state.get("daily") or {}).get(
+            datetime.now().strftime("%Y-%m-%d"))),
+    }
+
+
 def _push_stores() -> list[str]:
     """本次接管的门店：白名单 ∩ 已绑定群，再 ∩ 库里真实存在的门店。
 
@@ -251,13 +331,18 @@ def _loop() -> None:
     while True:
         try:
             now = datetime.now()
-            if _flag("SENTINEL_DAILY_PUSH") and (now.hour, now.minute) >= (hh, mm):
-                job_daily()
-            if (now - last_urge).total_seconds() >= 600:
-                job_urge()
+            if _enabled("daily") and (now.hour, now.minute) >= (hh, mm):
+                out = job_daily()
+                if not out.get("skipped"):
+                    _mark("daily", {"done": len(out.get("done") or []),
+                                    "failed": len(out.get("failed") or [])})
+            if _enabled("urge") and (now - last_urge).total_seconds() >= 600:
+                out = job_urge()
+                _mark("urge", {"sent": len(out.get("done") or [])})
                 last_urge = now
-            if _flag("SENTINEL_HIGH_ALERT") and (now - last_high).total_seconds() >= 1800:
-                job_high()
+            if _enabled("high") and (now - last_high).total_seconds() >= 1800:
+                out = job_high()
+                _mark("high", {"sent": len(out.get("sent") or [])})
                 last_high = now
         except Exception as exc:
             print(f"[jobs] 调度异常：{type(exc).__name__}: {exc}", flush=True)

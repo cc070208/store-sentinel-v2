@@ -301,6 +301,23 @@ class LlmConfigRow(Base):
     updated_at: Mapped[str | None] = mapped_column(String(19))
 
 
+class JobFlag(Base):
+    """定时推送开关（t_job_flag）：daily / urge / high。
+
+    为什么落在数据库而不是环境变量：开关要能在页面上点，
+    环境变量改完还得重启服务，店长不可能去服务器上改 .env。
+    环境变量仍然有效（且优先级更高）—— 那是给部署用的"总闸"，
+    比如本地开发用 SENTINEL_JOBS=false 直接关掉整个调度器。
+    """
+
+    __tablename__ = "t_job_flag"
+
+    key: Mapped[str] = mapped_column(String(16), primary_key=True)
+    enabled: Mapped[int] = mapped_column(Integer, default=1)
+    updated_at: Mapped[str | None] = mapped_column(String(19))
+    updated_by: Mapped[str | None] = mapped_column(String(64))
+
+
 class UploadLog(Base):
     """上传留痕：谁传了哪张表、多少行、跳过多少。"""
 
