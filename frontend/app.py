@@ -862,12 +862,36 @@ def _phenomenon(card: dict, metric: dict, unit: str,
         # 1 倍以内属于正常起伏，2 倍以上才值得问一句。
         z_txt = f"{abs(zf):.1f} 倍波动"
         z_cls = "neg" if abs(zf) >= 2 else ""
-    kv = (
-        f'<div class="dt-kvbox">'
-        f'<div><span>当天</span><b class="big">{_fmt_metric(val, unit)}</b></div>'
-        f'<div><span>平时水平</span><b>{_fmt_metric(base, unit)}</b></div>'
-        f'<div><span>偏离幅度</span><b class="{z_cls}">{z_txt}</b></div>'
-        f'</div>')
+    # 交付周期走「分布口径」：典型 P50 + 最慢 5%（P95）。
+    # 只给均值会把店长带偏 —— S01 那天 13 单里 6 单延迟，均值被拉到 15 天，
+    # 但典型单其实 12 天。先说"一半单在多少天以内"、"最慢那批多少天"，
+    # 店长才知道是该催那几单，还是整个流程都慢了。
+    _p50v, _p95v = metric.get("p50"), metric.get("p95")
+    _has_dist = (_p50v is not None and _p50v == _p50v
+                 and _p95v is not None and _p95v == _p95v)
+    if _has_dist:
+        _n, _dn = metric.get("cycle_n"), metric.get("cycle_delayed_n")
+        kv = (
+            f'<div class="dt-kvbox">'
+            f'<div><span>典型（一半单在）</span><b class="big">{_fmt_metric(_p50v, unit)}</b></div>'
+            f'<div><span>最慢 5%</span><b>{_fmt_metric(_p95v, unit)}</b></div>'
+            f'<div><span>平时水平</span><b>{_fmt_metric(base, unit)}</b></div>'
+            f'<div><span>偏离幅度</span><b class="{z_cls}">{z_txt}</b></div>'
+            f'</div>')
+        if _n:
+            _note = f"当天 {int(_n)} 单交付"
+            if _dn:
+                _note += f"，其中 {int(_dn)} 单延迟"
+            _note += "。均值容易被少数长单拉高，先看典型值和最慢那批。"
+            kv += (f'<div style="font-size:11.5px;color:var(--muted-foreground);'
+                   f'margin-top:6px;line-height:1.6;">{_note}</div>')
+    else:
+        kv = (
+            f'<div class="dt-kvbox">'
+            f'<div><span>当天</span><b class="big">{_fmt_metric(val, unit)}</b></div>'
+            f'<div><span>平时水平</span><b>{_fmt_metric(base, unit)}</b></div>'
+            f'<div><span>偏离幅度</span><b class="{z_cls}">{z_txt}</b></div>'
+            f'</div>')
     with st.container(border=True):
         c1, c2 = st.columns([1, 3.2], gap="medium")
         with c1:
@@ -1722,15 +1746,30 @@ def anomaly_card(card: dict, metrics_by_key: dict, expanded: bool = False) -> No
             or {})
     unit = meta.get("unit", card.get("unit", ""))
 
+    # 交付周期有分布口径时，列表上先写「典型 / 最慢 5%」而不是被长单拉高的均值。
+    # 这里的 _dist 同时决定右上角百分比用哪个口径，所以必须先算。
+    _p50, _p95 = meta.get("p50"), meta.get("p95")
+    _dist = (_p50 is not None and _p50 == _p50
+             and _p95 is not None and _p95 == _p95)
+
     delta_txt = "—"
-    if card.get("delta_pct") is not None:
+    if _dist and card.get("baseline"):
+        # 右上角的百分比必须跟主指标同口径：既然主线写「典型 12.0 天」，
+        # 涨幅就不能还用被长单拉高的均值算（16.2 vs 11.0 → +47%），
+        # 否则同一个卡片里两个数互相打架，店长不知道该信哪个。
+        delta_txt = f"{(_p50 / card['baseline'] - 1) * 100:+.0f}%"
+    elif card.get("delta_pct") is not None:
         delta_txt = f"{card['delta_pct']:+.0f}%"
     elif card.get("delta") is not None:
         delta_txt = f"{card['delta']:+.1f}"
 
     parts = []
     if meta or card.get("value") is not None:
-        parts.append(f"本期 <b>{fmt_value(card.get('value'), unit)}</b>")
+        if _dist:
+            parts.append(f"典型 <b>{fmt_value(_p50, unit)}</b>")
+            parts.append(f"最慢 5% <b>{fmt_value(_p95, unit)}</b>")
+        else:
+            parts.append(f"本期 <b>{fmt_value(card.get('value'), unit)}</b>")
         # 写「平时」不写「基线」：这一行是列表上最先被读到的字，术语会先绊一下
         parts.append(f"平时 <b>{fmt_baseline(card.get('baseline'), unit)}</b>")
     parts.append(f"<b>{sev}</b>")

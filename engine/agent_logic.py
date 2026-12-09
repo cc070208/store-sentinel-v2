@@ -241,6 +241,11 @@ TREND_METRICS: tuple[tuple[str, str], ...] = (
     ("到店率", "up"), ("成交率", "up"), ("交付周期", "down"),
 )
 
+# 在制单龄期门槛：一张还没交付的单，评估后超过这么多天仍未交付就算积压。
+# 取 7 天是因为正常单 P50 约 10~11 天，7 天还没交付意味着已经落后于典型节奏，
+# 但还没到"必须报交付超时"的程度 —— 这是留给店长干预的提前量。
+WIP_OVERDUE_DAYS = 7
+
 # 规则 4 的旧双阈值已废弃，改 Poisson 上尾概率（见 stat_thresholds）
 RULE_SURGE_PCT = 300               # 已废弃，保留防止外部脚本引用报错
 RULE_SURGE_ABS = 3                 # 已废弃
@@ -618,16 +623,123 @@ def calc_staff_stats(staff: pd.DataFrame | None, store: str, day: date) -> tuple
     return new_ratio, float(tenure.mean()), int(len(tenure))
 
 
-def calc_avg_cycle(deliv: pd.DataFrame | None, store: str, day: date) -> float:
+def _cycle_days(sub: pd.DataFrame) -> pd.Series:
+    """逐单交付时长：优先用「交付日期 − 评估日期」实时算，日期缺失才回落到静态字段。
+
+    为什么必须以日期差为准：
+        表里的 `周期_天` 是导出那一刻的快照。一旦评估日期被修正（补录、改约、
+        构造演示数据），快照就和事实脱节 —— 实测 S01 有 14 条评估日=交付日
+        却填了 9~23 天。日期差是唯一不会说谎的那一列，缓存只能当兜底。
     """
-    平均交付周期 = 当日「交付」订单的 周期_天 均值。
-    口径说明：按 `交付日期` 归集（周期是在交付那天才兑现的），而不是评估日期。
+    if sub is None or sub.empty:
+        return pd.Series(dtype=float)
+    given = (pd.to_numeric(sub["周期_天"], errors="coerce")
+             if "周期_天" in sub.columns else pd.Series(np.nan, index=sub.index))
+    if "评估日期" in sub.columns and "交付日期" in sub.columns:
+        ev = pd.to_datetime(sub["评估日期"], errors="coerce")
+        dv = pd.to_datetime(sub["交付日期"], errors="coerce")
+        real = (dv - ev).dt.days
+        # 只有 >=0 的日期差才可信；负数（补录错乱）或缺失时回落到静态值
+        real = real.where(real >= 0)
+        return real.where(real.notna(), given).astype(float)
+    return given.astype(float)
+
+
+def calc_cycle_stats(deliv: pd.DataFrame | None, store: str, day: date) -> dict[str, Any]:
+    """当日交付批次的时长分布。
+
+    口径：按 `交付日期` 归集（周期在交付那天才兑现），不是评估日期。
+
+    为什么返回 P50/P95 而不是只给均值：
+        均值会被一个批次拽歪 —— S01 那 6 单延迟把 10.8 天拉成 16.1 天，
+        店长看到「平均 16 天」会以为整店崩了，实际是多数单正常、少数单卡住。
+        P50 回答"大部分单要等多久"，P95 回答"最慢那批有多慢"，这才是可行动的。
     """
+    empty = {"available": False, "mean": np.nan, "p50": np.nan, "p95": np.nan,
+             "n": 0, "delayed_n": 0, "long_tail_n": 0, "max": np.nan}
     sub = _slice(deliv, store, day, "交付日期")
     if sub.empty:
+        return empty
+    vals = _cycle_days(sub).dropna()
+    if vals.empty:
+        return empty
+    p95 = float(np.percentile(vals, 95))
+    return {
+        "available": True,
+        "mean": float(vals.mean()),
+        "p50": float(vals.median()),
+        "p95": p95,
+        "n": int(len(vals)),
+        "delayed_n": (int((sub["状态"].astype(str) == "延迟").sum())
+                      if "状态" in sub.columns else 0),
+        "long_tail_n": int((vals > p95).sum()),
+        "max": float(vals.max()),
+    }
+
+
+def calc_avg_cycle(deliv: pd.DataFrame | None, store: str, day: date) -> float:
+    """当日平均交付周期（保留均值口径，供旧判定与去重逻辑使用）。"""
+    return calc_cycle_stats(deliv, store, day)["mean"]
+
+
+def calc_cycle_p95_threshold(deliv: pd.DataFrame | None, store: str,
+                             d0: date, d1: date) -> float:
+    """基线窗口内所有交付单的 P95 —— 「长尾门槛」。
+
+    用窗口全体单而不是每日 P95 的中位数：单日交付单少时 P95 抖动极大，
+    合并整段的分布才稳，而且它就是"这家店平时最慢那批"的直接定义。
+    """
+    if deliv is None or deliv.empty:
         return np.nan
-    vals = pd.to_numeric(sub["周期_天"], errors="coerce").dropna()
-    return float(vals.mean()) if len(vals) else np.nan
+    sub = _slice_range(deliv, store, d0, d1, "交付日期")
+    if sub.empty:
+        return np.nan
+    vals = _cycle_days(sub).dropna()
+    return float(np.percentile(vals, 95)) if len(vals) else np.nan
+
+
+def calc_wip_aging(deliv: pd.DataFrame | None, store: str, day: date) -> dict[str, Any]:
+    """在制单龄期：还没交付的单，到今天已经等了几天（领先指标）。
+
+    这是「交付超时」唯一的提前量 —— 按交付日统计永远是事后（单子交付了才知道
+    它等了多久），而还没交付的单已经在店里堆着了，那时店长还能干预。
+
+    数据前提：交付表必须保留未交付单（交付日期为空 / 晚于当日，或状态含
+    「处理中 / 在制 / 未交付 / 进行中」）。当前导出数据全部是已交付单，
+    所以这里会返回 available=False —— 前端要显示「数据源未提供在制单」，
+    绝不能把 0 单读成「没有积压」，那是把缺数据伪装成好消息。
+    """
+    empty = {"available": False, "n": 0, "avg_age": np.nan,
+             "max_age": np.nan, "over_n": 0, "over_days": 0}
+    if deliv is None or deliv.empty or "评估日期" not in deliv.columns:
+        return empty
+    d = deliv
+    mask = d["门店编号"].astype(str).str.strip() == str(store)
+
+    if "交付日期" in d.columns:
+        dv = pd.to_datetime(d["交付日期"], errors="coerce")
+        open_mask = dv.isna() | (dv > pd.Timestamp(day))
+    else:
+        open_mask = pd.Series(False, index=d.index)
+    if "状态" in d.columns:
+        st = d["状态"].astype(str)
+        open_mask = open_mask | st.str.contains("处理中|在制|未交付|进行中", na=False)
+
+    ev = pd.to_datetime(d["评估日期"], errors="coerce")
+    sub = d[mask & open_mask & ev.notna() & (ev <= pd.Timestamp(day))]
+    if sub.empty:
+        return empty
+
+    age = (pd.Timestamp(day) - pd.to_datetime(sub["评估日期"])).dt.days.clip(lower=0)
+    over_days = int(WIP_OVERDUE_DAYS)
+    return {
+        "available": True,
+        "n": int(len(age)),
+        "avg_age": float(age.mean()),
+        "max_age": float(age.max()),
+        "over_n": int((age >= over_days).sum()),
+        "over_days": over_days,
+    }
 
 
 def calc_complaint_aging(comp: pd.DataFrame | None, store: str, day: date) -> tuple[float, pd.DataFrame]:
@@ -774,10 +886,14 @@ def build_daily_metrics(tables: dict[str, pd.DataFrame], store: str, start: date
         aging_mean, _ = calc_complaint_aging(comp, store, d)
         duration_mean, _ = calc_complaint_duration(comp, store, d)
         new_ratio, avg_tenure, headcount = calc_staff_stats(tables.get("staff_roster"), store, d)
+        # 交付周期一次算全分布：均值给旧判定沿用，P50 给趋势序列（慢病用典型值看，
+        # 才不会被单日的长尾单拽着走）。
+        _cyc = calc_cycle_stats(deliv, store, d)
         records.append({
             "到店率": calc_arrival_rate(tables.get("appointment"), store, d),
             "成交率": calc_deal_rate(report, store, d),
-            "交付周期": calc_avg_cycle(deliv, store, d),
+            "交付周期": _cyc["mean"],
+            "交付周期P50": _cyc["p50"],
             "投诉率": calc_complaint_rate(comp, deliv, store, d),
             "投诉处理时长": duration_mean,
             # 下面两列不直接上看板：滞留用于诊断「积压」，件数是 Poisson 检测的输入
@@ -1011,7 +1127,17 @@ def compute_metrics(
             delta = np.nan
             delta_pct = np.nan
 
+        # 交付周期：把分布摘要一起挂上去（典型 P50 / 长尾 P95 / 样本数），
+        # 展示层直接用这一份，不再查一次表 —— 避免页面和判定各算一套口径。
+        _cyc_extra: dict[str, Any] = {}
+        if key == "交付周期":
+            _cs = calc_cycle_stats(tables.get("delivery"), store, day)
+            _cyc_extra = {"p50": _cs["p50"], "p95": _cs["p95"],
+                          "cycle_n": _cs["n"], "cycle_delayed_n": _cs["delayed_n"],
+                          "cycle_max": _cs["max"]}
+
         metrics.append({
+            **_cyc_extra,
             **meta,
             "value": value,
             "baseline": baseline,              # 中位数（稳健口径）
@@ -1462,7 +1588,12 @@ def detect_anomalies(
             _add(
                 "交付超时",
                 severity,
-                f"平均交付周期 {m['value']:.1f} 天，{_tag_metric}中位数 {m['baseline']:.1f} 天，"
+                f"平均交付周期 {m['value']:.1f} 天"
+                # 均值旁边直接给分布：只说「平均 16 天」会被读成整店都慢，
+                # 而实际是「多数单 12 天、少数单 23 天」—— 这两种结论的处置动作完全不同。
+                + (f"（典型 {m['p50']:.1f} 天、最慢 5% {m['p95']:.1f} 天、{m.get('cycle_n') or 0} 单交付）"
+                   if pd.notna(m.get("p50")) and pd.notna(m.get("p95")) else "")
+                + f"，{_tag_metric}中位数 {m['baseline']:.1f} 天，"
                 f"超出 {_extra2:+.1f} 天、偏离 {_z2:+.1f}σ"
                 f"（报警线 +{_P['z_warn']:.1f}σ）"
                 + ("，且连续两日越界" if _persist2 else ""),
@@ -1592,10 +1723,15 @@ def detect_anomalies(
         # 那正是"每天都正常"的表现。改用「距下跌前那一段的 σ」。
         _sig6 = next((float(x.get("min_sigma") or 0.0) for x in METRIC_META
                       if x["key"] == _key6), 0.0)
+        # 同 trend_breakdown：交付周期看每日典型值，均值会被集中交付的批次顶出假趋势
+        _hist6 = snapshot.get("history")
+        _tkey6 = ("交付周期P50"
+                  if (_key6 == "交付周期" and _hist6 is not None
+                      and "交付周期P50" in getattr(_hist6, "columns", [])) else _key6)
         _z6 = m.get("z")
         _hit: dict[str, Any] | None = None
         for _win, _min_days, _min_cum, _z_floor in TREND_WINDOWS:
-            _t = trend_stats(snapshot.get("history"), _key6, d,
+            _t = trend_stats(_hist6, _tkey6, d,
                              window=_win, better=_better6, min_sigma=_sig6)
             if not _t.get("可用") or _t.get("累计变化") is None:
                 continue
@@ -2009,8 +2145,13 @@ def _slice_trend(tables, store, day, md, avail, hist=None, bl_range=None,
             continue
         _sig = next((float(x.get("min_sigma") or 0) for x in METRIC_META
                      if x["key"] == key), 0.0)
-        t10 = trend_stats(hist, key, day, window=10, better=better, min_sigma=_sig)
-        t5 = trend_stats(hist, key, day, window=5, better=better, min_sigma=_sig)
+        # 交付周期趋势看每日典型值（P50），不看均值：一批延迟单集中交付
+        # 会把某天均值顶起来，制造出「突然变慢」的假趋势；典型值不受这批单影响。
+        _tkey = ("交付周期P50"
+                 if (key == "交付周期" and hist is not None
+                     and "交付周期P50" in getattr(hist, "columns", [])) else key)
+        t10 = trend_stats(hist, _tkey, day, window=10, better=better, min_sigma=_sig)
+        t5 = trend_stats(hist, _tkey, day, window=5, better=better, min_sigma=_sig)
         out["趋势明细"][key] = {
             "方向": "下跌为坏" if better == "up" else "上涨为坏",
             "当日": round(float(m["value"]), 3),
@@ -2285,9 +2426,13 @@ def scan_all_metrics(
             out["缺失列"].append(key)
             continue
 
-        raw_today = hist.loc[ts, key]
+        # 交付周期在扫描里也走典型值（P50）。卡片主线写「典型 12.0 天」，
+        # 证据表却摆均值的 16.2 天，同一页两个数打架，店长不知道该信哪个。
+        _col = ("交付周期P50"
+                if (key == "交付周期" and "交付周期P50" in hist.columns) else key)
+        raw_today = hist.loc[ts, _col]
         today = float(raw_today) if pd.notna(raw_today) else None
-        window = hist.loc[win_mask, key].dropna()
+        window = hist.loc[win_mask, _col].dropna()
         bl = stat_thresholds.robust_baseline(window.tolist(),
                                              min_sigma=meta["min_sigma"])
         base = float(bl["center"]) if pd.notna(bl["center"]) else None
@@ -2297,7 +2442,7 @@ def scan_all_metrics(
 
         level = _scan_level(z, dev, today, base)
         # 趋势与「当日偏离」是两件事：今天正常、但连跌一周，同样要摆到台面上。
-        _t5 = trend_stats(hist, key, day=day, window=5, better=meta["better"])
+        _t5 = trend_stats(hist, _col, day=day, window=5, better=meta["better"])
         rows.append({
             "指标": key,
             "层级": meta["tier"],
@@ -3043,6 +3188,7 @@ def _slice_delivery(tables, store, day, md, avail, hist=None, bl_range=None) -> 
     sub = _slice(deliv, store, day, "交付日期")
     avail["交付周期表"] = "正常" if not sub.empty else "缺失或无记录"
 
+    cyc = calc_cycle_stats(deliv, store, day)
     delay_n = normal_n = 0
     delay_avg = np.nan
     by_product: dict[str, int] = {}
@@ -3054,16 +3200,50 @@ def _slice_delivery(tables, store, day, md, avail, hist=None, bl_range=None) -> 
         delay_df = sub[st == "延迟"]
         delay_n = int(len(delay_df))
         normal_n = int((st == "正常").sum())
-        cyc = pd.to_numeric(delay_df["周期_天"], errors="coerce").dropna()
-        delay_avg = float(cyc.mean()) if len(cyc) else np.nan
+        # 延迟单的平均时长也走实时日期差，不再读静态快照
+        _dcyc = _cycle_days(delay_df).dropna()
+        delay_avg = float(_dcyc.mean()) if len(_dcyc) else np.nan
         if has_product and not delay_df.empty:
             by_product = delay_df["产品类型"].astype(str).value_counts().to_dict()
+
+    # ---- 长尾门槛：基线窗口里「平时最慢那批」是多少天 ----
+    # 用整段窗口的 P95，而不是每天 P95 再取中位数：单日交付单少时 P95 抖动极大，
+    # 合并整段的分布才稳，而且它就是店长问「平时最慢大概多久」的直接答案。
+    if bl_range is not None:
+        _p95_base = calc_cycle_p95_threshold(deliv, store, bl_range[0], bl_range[1])
+    else:
+        _p95_base = calc_cycle_p95_threshold(deliv, store,
+                                             day - timedelta(days=7),
+                                             day - timedelta(days=1))
+    _vals_today = _cycle_days(sub).dropna() if not sub.empty else pd.Series(dtype=float)
+    _over_tail = (int((_vals_today > _p95_base).sum())
+                  if (pd.notna(_p95_base) and len(_vals_today)) else 0)
+    avail["长尾门槛"] = "正常" if pd.notna(_p95_base) else "基线交付单不足"
+
+    wip = calc_wip_aging(deliv, store, day)
+    # 在制单是「交付超时」唯一的提前量：单还没交付，但已经在店里等着了。
+    # 数据源没有未交付单时必须说清楚，不能显示 0 单 —— 那会被读成"没有积压"。
+    if wip["available"]:
+        _wip_txt = (f"{wip['n']} 单在制，平均已等 {wip['avg_age']:.0f} 天、"
+                    f"最长 {wip['max_age']:.0f} 天"
+                    + (f"；其中 {wip['over_n']} 单超过 {wip['over_days']} 天"
+                       if wip["over_n"] else ""))
+    else:
+        _wip_txt = "数据源未提供在制单（当前导出只含已交付订单），无法提前预警"
 
     staff_sig = _new_staff_signal(hist, day)
     avail["排班记录（人员结构）"] = "正常" if staff_sig["可用"] else "缺失（人员支线降级）"
 
     out = {
         "当日平均交付周期_天": round(_num(md["交付周期"]["value"], np.nan), 1) if pd.notna(md["交付周期"]["value"]) else None,
+        # 典型值 / 长尾值：店长先看这两个，均值只在需要对照旧口径时才看
+        "当日典型交付周期_P50_天": round(cyc["p50"], 1) if pd.notna(cyc["p50"]) else None,
+        "当日长尾交付周期_P95_天": round(cyc["p95"], 1) if pd.notna(cyc["p95"]) else None,
+        "当日交付单数_用于分布": cyc["n"],
+        "平时长尾门槛_P95_天": round(_p95_base, 1) if pd.notna(_p95_base) else None,
+        "今日超出平时长尾的单数": _over_tail,
+        "在制单_领先预警": _wip_txt,
+        "_在制积压": wip,
         "交付周期7日基线_天": round(_num(md["交付周期"]["baseline"], np.nan), 1) if pd.notna(md["交付周期"]["baseline"]) else None,
         "当日交付单数": int(len(sub)),
         "延迟单数": delay_n,
