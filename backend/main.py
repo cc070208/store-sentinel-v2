@@ -36,6 +36,7 @@ from dotenv import load_dotenv
 from fastapi import (BackgroundTasks, Depends, FastAPI, File, Form, Header,
                      HTTPException, Request, UploadFile)
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete, or_, select, text, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -43,6 +44,7 @@ from sqlalchemy.orm import Session
 
 import agent_logic as al
 import health as legacy_health
+import validation as vd
 from shared.database import (DATABASE_URL, SessionLocal, engine, get_db, init_db,
                              log_access, pragma_status)
 from shared.models import (
@@ -381,6 +383,25 @@ def _store_ids() -> list[str]:
     return [str(r) for r in rows if r]
 
 
+def _dim_store_ids() -> set[str] | None:
+    """门店建档的权威来源（dim_store），用于上传时的引用完整性校验。
+
+    为什么不复用 `_store_ids()`：那个是从 f_daily_report 反推门店列表，
+    是"数据里出现过谁"，不是"谁在系统里建过档"。做引用校验必须用后者 ——
+    否则一个从未传过日报的门店，其数据会被判成"门店不存在"。
+    查不到（新部署、空库）时返回 None，调用方跳过这项校验，
+    不能因为维度表没准备好就把一切上传都拒了。
+    """
+    try:
+        with engine.connect() as conn:
+            rows = conn.execute(
+                text('SELECT DISTINCT store_id FROM dim_store')).scalars().all()
+        got = {str(r) for r in rows if r}
+        return got or None
+    except Exception:
+        return None
+
+
 def _latest_day(store: str) -> str:
     tables, _ = _dataset(store)
     ds = al.available_dates(tables)
@@ -405,8 +426,26 @@ def _disp_map(store: str, day: str) -> dict[str, dict]:
 SLA_MINUTES = 30
 
 
+def _ref_now(day: str) -> pd.Timestamp:
+    """算等待时长用的"现在"。
+
+    生产里经营日永远是"昨天"，用系统时钟没错。但补录历史、数据回放、或演示
+    数据把经营日放在未来时（数据 12-16、机器 12-13），系统时钟会让同一个数
+    算出两种谎话：轨迹早于机器时间就是"指派后已过 14 天"，晚于机器时间就是
+    "已过 0 分钟、时限内"。根因不是脏数据，是"现在"有两个来源。
+    这里把参考时间夹到「不早于数据日收盘」——经营日早于今天的生产路径完全不变。
+    """
+    now = pd.Timestamp.now().floor("s")
+    try:
+        day_end = (pd.Timestamp(str(day)) + pd.Timedelta(days=1)
+                   - pd.Timedelta(seconds=1))
+    except (ValueError, TypeError):
+        return now
+    return max(now, day_end)
+
+
 def _wait_info(trail: list[dict], anomaly_id: str, status: str,
-               disposed_at: str = "") -> dict:
+               disposed_at: str = "", day: str = "") -> dict:
     """等待时长与超时判定（详情页顶部时效条的唯一数据源）。
 
     起点：有指派就从**首次指派**算（换人不重置 SLA），没指派就从系统报出算。
@@ -443,7 +482,7 @@ def _wait_info(trail: list[dict], anomaly_id: str, status: str,
             return None
 
     start = _ts(first_assign) or _ts(detected)
-    end = _ts(closed_at) or pd.Timestamp.now()
+    end = _ts(closed_at) or _ref_now(day)
     mins = None
     if start is not None:
         mins = max(0, int((end - start).total_seconds() // 60))
@@ -579,6 +618,110 @@ def _persist_anomalies(store: str, day: str, items: list[dict]) -> int:
     return len(rows)
 
 
+def _prior_anomalies(store: str, day: str, days: int = 30,
+                     limit: int = 12) -> list[dict]:
+    """该店本次之前 N 天内已报过的异常，按「规则+指标」聚合。
+
+    为什么聚合而不是逐条取：连续 5 天的投诉滞留会占满整个列表，但真正有用的是
+    「哪些问题发生过、最近一次是哪天、复发了几次」。逐条反而让模型只看到同一件事，
+    然后把它当成"很多不同的问题"。
+
+    边界：只读已落库的记录。某天如果没跑过检测（没人打开过那天、调度器也没跑），
+    那天就没有记录 —— 这是「前情」的固有缺口，不能当成「那天没问题」。
+    所以切片的空结果话术写的是"没有报过异常"，不是"没有异常"。
+    """
+    d0 = (date.fromisoformat(str(day)) - timedelta(days=int(days))).isoformat()
+    sql = text("""
+        SELECT rule_code, metric_key, severity, title,
+               MAX(biz_date) AS last_date, COUNT(*) AS times
+        FROM t_anomaly_log
+        WHERE store_id = :s AND biz_date < :d AND biz_date >= :f
+        GROUP BY rule_code, metric_key
+        ORDER BY last_date DESC, times DESC
+        LIMIT :n
+    """)
+    try:
+        with engine.connect() as conn:
+            rows = conn.execute(sql, {"s": store, "d": str(day),
+                                      "f": d0, "n": int(limit)}).mappings().all()
+    except Exception as exc:                 # 读不到前情不能拖垮归因
+        print(f"[prior] 前情查询跳过：{type(exc).__name__}: {exc}")
+        return []
+    return [{"发生日": r["last_date"], "告警": r["title"], "指标": r["metric_key"],
+             "严重度": r["severity"], "次数": r["times"]} for r in rows]
+
+
+def _attach_streak(items: list[dict], store: str, day: str) -> list[dict]:
+    """给每条异常标注「连续第 N 天」，N 含当天。
+
+    为什么需要这个：同一条「成交率持续下滑」连报 4 天，列表每天只显示当天那一条，
+    店长看到的是"今天又报了一个中"——看不出这已经是第 4 天没解决。
+    慢性问题不会因此被忽视，而是被重复成一件新事，每次看起来都不严重。
+
+    口径：同门店 + 同规则 + 同指标，按**自然日**逐日往前数，中间缺一天即中断。
+    缺日既可能是"当天正常"，也可能是"当天没跑检测"，系统无法区分，
+    一律按中断处理 —— 宁可少报天数，不能把"没检测"读成"连续恶化"。
+    这与在制积压那条同源：缺数据既不读成好消息，也不读成坏消息。
+    """
+    if not items:
+        return items
+    try:
+        with engine.connect() as conn:
+            rows = conn.execute(text("""
+                SELECT DISTINCT rule_code, metric_key, biz_date
+                FROM t_anomaly_log
+                WHERE store_id = :s AND biz_date <= :d
+            """), {"s": store, "d": str(day)}).all()
+    except Exception as exc:                 # 数不出天数不能拖垮列表
+        print(f"[streak] 连续天数跳过：{type(exc).__name__}: {exc}")
+        return items
+
+    rev = {v: k for k, v in ANOMALY_TO_KEY.items()}
+    seen: dict[tuple[str, str], set[str]] = {}
+    for rc, mk, bd in rows:
+        key = (str(rc or ""), rev.get(str(mk or ""), str(mk or "")))
+        seen.setdefault(key, set()).add(str(bd)[:10])
+
+    for it in items:
+        # 卡片侧的指标键可能是中文也可能是旧英文字母，两边同归一，避免同一件事数不出天数
+        _mk_it = str(it.get("metric_key") or "")
+        key = (str(it.get("rule_code") or ""), rev.get(_mk_it, _mk_it))
+        dates = seen.get(key) or set()
+        cur = date.fromisoformat(str(day))
+        n = 0
+        while cur.isoformat() in dates:
+            n += 1
+            cur -= timedelta(days=1)
+        # n 为 0 说明当天这条还没落库（接口算完就返回、尚未持久化），至少算第 1 天
+        it["streak_days"] = max(n, 1)
+    return items
+
+
+def _backfill_anomalies(store: str, days: int = 30) -> int:
+    """把过去 N 天的检测结果补写进 t_anomaly_log。
+
+    为什么需要：前情依赖「那一天跑过检测」。日常使用中调度器每天会跑，但三种情况
+    会出现空档 —— 新部署、补传了历史数据、或者某几天没人打开页面。空档期间哪怕
+    数据里真有异常，也不会落库，归因于是看不到"之前埋的坑"。
+
+    这里只补「检测 + 落库」，不补处置状态；已存在的记录按幂等规则只更新元数据。
+    """
+    if store not in _store_ids():
+        raise HTTPException(status_code=404, detail=f"门店 {store} 不存在")
+    end = date.fromisoformat(_latest_day(store))
+    pk = json.dumps(thresholds_for(store), sort_keys=True, ensure_ascii=False)
+    written = 0
+    for i in range(1, int(days) + 1):
+        d = (end - timedelta(days=i)).isoformat()
+        try:
+            anomalies, _ = _snapshot(store, d, 7, pk)
+        except Exception as exc:            # 数据不足的日子跳过，不让整批中断
+            print(f"[backfill] {store} {d} 跳过：{type(exc).__name__}: {exc}")
+            continue
+        written += _persist_anomalies(store, d, anomalies)
+    return written
+
+
 def _build_snapshot(store: str, day: str | None, lookback: int) -> dict:
     """看板的核心一次算完：指标卡 + 异常卡片列表（前端不再加工）。"""
     if store not in _store_ids():
@@ -602,12 +745,13 @@ def _build_snapshot(store: str, day: str | None, lookback: int) -> dict:
         m = by_key.get(ANOMALY_TO_KEY.get(str(a.get("指标键")), "")) or {}
         rec = dmap.get(str(a.get("异常编号"))) or {}
         owner = str(rec.get("owner") or "")
-        team = _split_team(rec.get("owner_team")) or ([owner] if owner else [])
+        # owner_team 里带着主责本人，原样下发会让"协同"列表把责任人再列一遍；
+        # 前端导出 CSV 曾靠 team[1:] 猜顺序，换人/撤销过一次就对不上了。
+        team = [t for t in (_split_team(rec.get("owner_team")) or []) if t and t != owner]
         cards.append({
             "id": str(a.get("异常编号")),
             "store_id": a.get("门店编号") or store,
             "day": day,
-            "type": a.get("类型"),
             "severity": a.get("严重度"),
             "rule_code": a.get("规则编号"),
             "metric_key": a.get("指标键"),
@@ -632,6 +776,9 @@ def _build_snapshot(store: str, day: str | None, lookback: int) -> dict:
         })
     sev_order = {"高": 0, "中": 1, "低": 2}
     cards.sort(key=lambda x: (sev_order.get(str(x["severity"]), 9), str(x["id"])))
+    # 连续天数在这里统一注入：列表、详情、调度推送、飞书预览都从这里拿，
+    # 不给每个调用点各算一遍 —— 口径只允许有一个来源。
+    _attach_streak(cards, store, day)
 
     return {
         "store": store, "day": day, "lookback": int(lookback),
@@ -854,9 +1001,17 @@ def bootstrap(store: str | None = None,
 
     tables, quality = _dataset(store)
     dates = [d.isoformat() for d in al.available_dates(tables)]
+    # 字段级体检：结构齐全不代表值是对的，脏值会让指标悄悄少算几行。
+    # 5 张表全跑约 0.09 秒，不值得再加一层缓存（加了反而要跟数据变更同步）。
+    _sids = _dim_store_ids()
+    _fq = {k: vd.field_quality(k, tables.get(k), store_ids=_sids)
+           for k in ("daily_report", "appointment", "delivery",
+                     "complaint", "staff_roster")
+           if tables.get(k) is not None}
     return _clean({
         "store": store, "stores": ids, "day": dates[0] if dates else "", "dates": dates,
-        "thresholds": thresholds_for(store), "health": legacy_health.check(tables, quality, None),
+        "thresholds": thresholds_for(store),
+        "health": legacy_health.check(tables, quality, None, field_q=_fq),
         "rows": {k: (0 if v is None else len(v)) for k, v in tables.items()},
     })
 
@@ -870,6 +1025,22 @@ def reload_cache(user: dict = Depends(current_user)) -> dict:
     _snapshot.cache_clear()
     _staff_names.cache_clear()      # 补录/改名后不重启也能生效
     return {"ok": True}
+
+
+@app.post("/api/anomalies/backfill")
+def backfill_anomalies(store: str, days: int = 30,
+                       user: dict = Depends(current_user)) -> dict:
+    """回补历史异常记录 —— 「跨日追因」的前置动作。
+
+    不补历史，前情永远是空的：前情读的是 t_anomaly_log，而它只记「那天跑过检测」的
+    结果。这里把过去 N 天补算一遍，让归因能看到"之前报过什么"。
+    """
+    if user["role"] not in ("hq", "general_manager"):
+        raise HTTPException(status_code=403, detail="只有总部/总经理可回补历史异常")
+    _require_store(store, user)
+    written = _backfill_anomalies(store, max(1, min(int(days), 90)))
+    _clear_attribution_cache()          # 前情变了，旧归因必须失效
+    return {"ok": True, "store": store, "days": days, "written": written}
 
 
 # ---------- ① 看板顶部四个数字 ----------
@@ -920,15 +1091,20 @@ def anomaly_detail(anomaly_id: str, store: str, day: str | None = None,
 
     tables, _ = _dataset(store)
     cfg = _llm_cfg()
+    # 前情先查：它要参与缓存指纹，否则补录了历史异常之后，旧归因永远不会失效
+    prior = _prior_anomalies(store, snap["day"])
+    prior_key = (len(prior), max((str(p.get("发生日") or "") for p in prior), default=""))
     cache_key = (anomaly_id, store, snap["day"], int(lookback),
-                 params_key, _llm_fingerprint(cfg))
+                 params_key, _llm_fingerprint(cfg), prior_key)
     attribution = _ATTRIBUTION_CACHE.get(cache_key)
     if attribution is None:
         try:
             attribution = al.analyze_anomaly(tables, raw, use_llm=bool(cfg),
-                                             llm_config=cfg, snapshot=raw_snap)
+                                             llm_config=cfg, snapshot=raw_snap,
+                                             prior=prior)
         except Exception:                 # 模型不可用就退回规则引擎，页面不能因此挂掉
-            attribution = al.analyze_anomaly(tables, raw, use_llm=False, snapshot=raw_snap)
+            attribution = al.analyze_anomaly(tables, raw, use_llm=False,
+                                            snapshot=raw_snap, prior=prior)
         # 上限保护：缓存不会无限涨；超了就整批清掉
         if len(_ATTRIBUTION_CACHE) >= 256:
             _ATTRIBUTION_CACHE.clear()
@@ -1022,7 +1198,8 @@ def anomaly_detail(anomaly_id: str, store: str, day: str | None = None,
         try:
             # at 里带微秒（15:12:19.561789），strptime 的固定格式会失败
             started = pd.to_datetime(first["at"])
-            waited = max(0, int((pd.Timestamp.now() - started).total_seconds() // 60))
+            # 和时效条用同一个"现在"，否则两处会各算一个数（一个 14 天一个 0 分钟）
+            waited = max(0, int((_ref_now(snap["day"]) - started).total_seconds() // 60))
         except Exception:
             pass
         # 当前处理组取**最近一次**指派（换过人就要显示新人），
@@ -1076,7 +1253,7 @@ def anomaly_detail(anomaly_id: str, store: str, day: str | None = None,
         "metric": metric, "baseline_label": snap["baseline_label"],
         "trail": trail, "assign_info": assign_info,
         "wait": _wait_info(trail, anomaly_id, str(card["status"]),
-                           str(card.get("disposed_at") or "")),
+                           str(card.get("disposed_at") or ""), day=snap["day"]),
         "trend": trend,
         "all_staff": all_staff,
         "suggest_team": suggest_team,
@@ -2172,9 +2349,34 @@ async def upload(table: str = Form(...), file: UploadFile = File(...),
 
     df.columns = [str(c).strip().lstrip("\ufeff") for c in df.columns]
     missing = [c for c in spec["cols"] if c not in df.columns]
+
+    # 缺列时先反查一次：这批列是不是完整符合另一张表？
+    # 「缺少必需列：预约编号、状态、确认方式」这种提示，用户会以为自己导出工具坏了，
+    # 不会想到是下拉选错表 —— 于是要么反复重导，要么手工补几列空列凑过去。
+    # 直接说"你选的是预约到店，但文件是门店日报"，一步到位。
+    det = vd.detect_table(df.columns, {k: v["cols"] for k, v in UPLOAD_SPEC.items()})
+    others = [k for k in det["exact"] if k != table]
+    if missing and others:
+        guess = max(others, key=lambda k: det["scores"][k]["命中"])
+        glabel = UPLOAD_SPEC[guess]["label"]
+        return JSONResponse(status_code=422, content={
+            "detail": "上传的表选错了",
+            "errors": [{
+                "列": "整份文件",
+                "行": [],
+                "规则": (f'你选的是「{spec["label"]}」，但这份文件的列完全符合「{glabel}」'),
+                "建议": (f'把「选择要导入的表」切换到「{glabel}」再上传；'
+                         f'若文件确实就是{glabel}导出，那说明导出时选错了报表'),
+            }],
+            "warnings": [],
+        })
     if missing:
         raise HTTPException(status_code=422,
                             detail=f"缺少必需列：{missing}（当前列：{list(df.columns)[:8]}）")
+
+    # 多出来的列会被 df[spec["cols"]] 静默丢弃。这本身不一定是错（导出工具常带
+    # 备注列），但如果是传错表，它就是最早的信号，所以记一条提示而不是当作没看见。
+    extra_cols = [c for c in df.columns if c not in spec["cols"]]
 
     df = df[spec["cols"]].replace({"": None})
     if user["role"] == "store_manager":
@@ -2183,6 +2385,20 @@ async def upload(table: str = Form(...), file: UploadFile = File(...),
         if bad:
             raise HTTPException(status_code=403,
                                 detail=f"店长只能上传本店数据，检测到 {sorted(bad)}")
+
+    # 字段级校验：到这里"列"已经齐了，但值还可能是脏的。
+    # 硬错拒绝整批，并说清「第 N 行 · 哪一列 · 什么值 · 允许什么」——
+    # 只说"上传失败"会逼门店绕开系统手工改库，那比脏数据更糟。
+    # 软错放行，随返回体带回去，让体检能把结论置信度降下来。
+    vres = vd.validate_batch(table, df, store_ids=_dim_store_ids(), row_offset=2)
+    if not vres["ok"]:
+        return JSONResponse(status_code=422, content={
+            "detail": (f'数据校验未通过：{vres["stats"]["硬错行数"]} 行有问题，'
+                       f'涉及 {len(vres["errors"])} 类'),
+            "errors": vres["errors"],
+            "warnings": vres["warnings"],
+            "stats": vres["stats"],
+        })
 
     cols_sql = ", ".join(f'"{c}"' for c in spec["cols"])
     holders = ", ".join("?" * len(spec["cols"]))
@@ -2215,6 +2431,12 @@ async def upload(table: str = Form(...), file: UploadFile = File(...),
     return {"ok": True, "table": table, "label": spec["label"], "rows_in": rows_in,
             "inserted": inserted, "updated": max(0, rows_in - inserted),
             "rows_after": after,
+            "warnings": ([{
+                "列": "、".join(extra_cols[:5]),
+                "行": [],
+                "规则": f"文件里有 {len(extra_cols)} 列不属于「{spec['label']}」，已忽略",
+                "建议": "若这些列本该有用，说明表选错了或导出的是别的报表",
+            }] if extra_cols else []) + vres["warnings"],
             "msg": f"{spec['label']}：新增 {inserted} 行，更新 {rows_in - inserted} 行"}
 
 
@@ -2736,7 +2958,8 @@ def feishu_preview(anomaly_id: str, store: str, day: str | None = None,
             status=str(card.get("status") or "待处理"), web_path="/",
             advice=str(_advice).rstrip("。；; "),
             team_text=str(_info.get("team_text") or ""),
-            plain=str((detail.get("attribution") or {}).get("白话") or ""))
+            plain=str((detail.get("attribution") or {}).get("白话") or ""),
+            streak_days=int(card.get("streak_days") or 1))
     return {"ok": True, "kind": kind, "card": payload,
             "webhook_body": fs.webhook_payload(payload)}
 

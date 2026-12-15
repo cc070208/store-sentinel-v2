@@ -328,6 +328,7 @@ def job_high(force: bool = False) -> dict:
                     delta_pct=c.get("delta_pct"), status=str(c.get("status") or "待处理"),
                     recommend_id=str(c.get("assignee") or ""),
                     recommend_name=str(c.get("assignee_name") or ""),
+                    streak_days=int(c.get("streak_days") or 1),
                     link_mode=True)
                 fs.deliver(card, store_id=store)
                 seen[str(c["id"])] = datetime.now().isoformat(timespec="seconds")
