@@ -292,6 +292,25 @@ def get_upload_spec() -> dict:
     return _call("GET", "/api/upload/spec")
 
 
+def _fmt_validation(head: str, errors: list[dict]) -> str:
+    """把后端返回的字段级错误排成能直接照着改的清单。
+
+    后端给的是「列 / 行 / 规则」，这里拼成人话。为什么不显示原始 JSON：
+    门店看到 {"规则": "取值不在允许范围"} 还得自己翻译，等于没给信息。
+    """
+    lines = [str(head), ""]
+    for e in errors or []:
+        rows = "、".join(str(r) for r in (e.get("行") or []))
+        where = f"第 {rows} 行 · " if rows else ""
+        line = f'- {where}{e.get("列", "")}：{e.get("规则", "")}'
+        if e.get("建议"):
+            line += f'（{e["建议"]}）'
+        lines.append(line)
+    lines.append("")
+    lines.append("改完重新上传即可，同一批数据不会部分入库。")
+    return "\n".join(lines)
+
+
 def upload_csv(table: str, filename: str, content: bytes, operator: str = "") -> dict:
     safe_name = "upload.csv"          # 中文文件名会让 multipart 头报编码错
     try:
@@ -304,10 +323,14 @@ def upload_csv(table: str, filename: str, content: bytes, operator: str = "") ->
         raise APIError(HINT) from None
     if resp.status_code >= 400:
         try:
-            detail = resp.json().get("detail")
+            body = resp.json()
         except Exception:
-            detail = resp.text[:200]
-        raise APIError(f"上传失败：{detail}")
+            body = {}
+        detail = body.get("detail") or resp.text[:200]
+        errs = body.get("errors") or []
+        if errs:
+            detail = _fmt_validation(detail, errs)
+        raise APIError(f"上传失败：\n\n{detail}")
     st.cache_data.clear()
     return resp.json()
 

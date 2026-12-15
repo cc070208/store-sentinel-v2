@@ -2203,6 +2203,78 @@ def _slice_trend(tables, store, day, md, avail, hist=None, bl_range=None,
     return out
 
 
+# 归因 → 它能解释的指标族。用来检查「结论是否覆盖了扫描发现的恶化项」。
+# 不追求完备，只求不漏报明显矛盾：结论说触达、扫描却是投诉在恶化，必须指出来。
+_CAUSE_METRIC_HINTS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    (("触达", "短信", "确认"), ("改约率", "改约数", "预约量")),
+    (("投诉", "客诉", "售后"), ("投诉件数", "投诉滞留", "投诉率", "投诉处理时长")),
+    (("交付", "排期", "等待过久"), ("交付周期", "等待时长", "预约量")),
+    (("人员", "新人", "司龄", "熟练"), ("新人占比", "平均司龄", "在岗人数")),
+    (("缺货", "供应链"), ("缺货型号数",)),
+    (("体验", "等待时长"), ("等待时长",)),
+    (("需求", "季节", "市场"), ("预约量", "到店率")),
+)
+
+
+def coverage_gap(cause: str, worse_metrics: list[str]) -> list[str]:
+    """结论解释不了的恶化项。
+
+    为什么需要：页面会写「和上面的结论对得上」。如果结论只解释了 4 项里的 1 项，
+    这句话就是假的 —— 店长会以为整盘都核对过了，从而漏掉另一条线。
+    宁可明说「这条还没解释」，也不要给一个虚假的一致性保证。
+    """
+    if not cause or not worse_metrics:
+        return []
+    covered: set[str] = set()
+    for kws, mets in _CAUSE_METRIC_HINTS:
+        if any(k in str(cause) for k in kws):
+            covered.update(mets)
+    return [m for m in worse_metrics if m not in covered]
+
+
+def _format_prior(prior: list[dict[str, Any]] | None, day: date,
+                  days: int = 30) -> dict[str, Any]:
+    """把「本次之前该店报过的异常」整理成模型可读的事实块。
+
+    为什么需要它：归因如果只喂当日切片，模型看不见「几天前投诉爆过、今天才反映到
+    到店率」这类跨期因果，只能就当天解释当天，把结果的原因安到当天能看见的因素上。
+    这里补的是**事实**，不是结论 —— 能不能算因果仍由模型按业务链判断，
+    而且必须写明「X 月 X 日」，不允许说「之前」这种模糊指代。
+
+    窗口取 30 天（不是 14 天）：零售客户流失的滞后不是几天，而是二到四周 ——
+    投诉没处理 → 口碑受影响 → 下次不再来，这个链条走完通常要半个月以上。
+    窗口写死成 14 天，等于把真正要抓的那类跨期因果挡在门外。
+    风险用**分档**控制而不是靠缩窗口：间隔越远，允许它在结论里的权重越低。
+    """
+    recs: list[dict[str, Any]] = []
+    for r in prior or []:
+        d = str(r.get("发生日") or "")
+        gap = None
+        if d:
+            try:
+                gap = (pd.Timestamp(day).date() - pd.Timestamp(d).date()).days
+            except (ValueError, TypeError):
+                gap = None
+        if gap is not None and (gap <= 0 or gap > days):
+            continue                      # 当天的不算前情，超窗口的不进上下文
+        recs.append({
+            "发生日": d,
+            "距今天数": gap,
+            "告警": str(r.get("告警") or ""),
+            "指标": str(r.get("指标") or ""),
+            "严重度": str(r.get("严重度") or ""),
+            "次数": int(r.get("次数") or 1),
+        })
+    if not recs:
+        return {
+            "窗口": f"前 {days} 天",
+            "条数": 0,
+            "说明": (f"该店前 {days} 天没有报过异常，本次更像孤立事件；"
+                     f"不要把它归因为「长期积累」或「历史欠账」。"),
+        }
+    return {"窗口": f"前 {days} 天", "条数": len(recs), "记录": recs}
+
+
 def build_feature_slice(
     tables: dict[str, pd.DataFrame],
     store: str,
@@ -2210,6 +2282,7 @@ def build_feature_slice(
     anomaly_type: str,
     snapshot: dict[str, Any] | None = None,
     primary: str = "",
+    prior: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """
     按异常类型，在 Pandas 里做聚合，产出一个「小而准」的特征 JSON。
@@ -2239,6 +2312,9 @@ def build_feature_slice(
             "基线有效天数": {m["key"]: m["baseline_days"] for m in snap["metrics"]},
         },
         "_数据可用性": {},
+        # 前情放在「特征」之外：它不是当日的统计特征，而是时间轴上已发生的事实。
+        # 混进「特征」里，模型会把它当成同期证据，讲成"今天也在恶化"。
+        "_前情": _format_prior(prior, day),
         "特征": {},
     }
 
@@ -3480,7 +3556,35 @@ SYSTEM_PROMPT = """你是连锁听力健康门店的「经营异常归因助手�
 - _数据可用性：每个数据源是否正常（若某项为「缺失」，你必须降低置信度并在证据中说明）
 - 候选归因：**本异常类型的主推项**，按相关性从高到低排列，应优先在这里选
 - 全部可选归因：可接受的全集，含跨域传导项（如「客诉积压引发的客户流失」）
+- _前情：本次报警**之前**该店报过的异常（按问题聚合，带发生日与距今天数）
 - 特征：系统在数据仓库里**预先聚合好的统计特征**，不是原始业务明细
+
+# _前情：本次之前该店报过什么（跨期归因的唯一依据）
+
+门店的问题常常是"之前埋的坑"：交付先拖慢，客户先不满，几天甚至几周后才反映到
+到店率和成交率上。如果只看当天，模型会把结果的原因安到当天能看见的因素上。
+
+`_前情` 就是这条时间轴：**本次报警之前 30 天内**该店已经报过的异常，按问题聚合，每条形如
+「2026-11-25 · 投诉激增 · 投诉件数 · 高 · 距今 21 天 · 复发 1 次」。
+
+它和「全景扫描」不是一回事，不能混用。四条规则：
+
+1. **允许跨期归因，但必须点到日期。** 写「11 月 25 日曾报投诉激增」，
+   不许写「之前投诉多」「长期积累」这类没有时间的说法 —— 店长要能回去核。
+2. **必须说得出业务链。** 只有链条成立才可用：交付变慢 → 客户催单与流失 →
+   数日后到店率或成交率下降；投诉积压 → 口碑受损 → 后续预约减少。
+   说不出中间环节的，就不许把它当原因。
+3. **间隔越远，权重越低。** 按三档处理：
+   - **7 天以内**：可以进主证据，置信度照常给
+   - **8~14 天**：只能作辅助说明，置信度不高于 0.7
+   - **15~30 天**：只能作背景参考，**不得作为主因**，置信度不高于 0.6，
+     并且必须写明"间隔较远、因果链未被证实"，不能当成已确认的结论
+   超过 30 天的记录不在上下文里，也不许自己猜。
+4. **条数为 0 时，把本次当孤立事件。** 明确写「前 30 天没报过异常」，
+   不要编造"长期问题""历史欠账"这类无依据的说法。
+
+引用前情时，「证据」条目里要带日期，例如：
+「11 月 25 日曾报投诉滞留（高），近一个月积累 2 次 —— 客户上次没等到处理结果。」
 
 # 最重要的一节：特征._全景扫描
 系统每次报警都会把该店 **15 个经营指标全部算一遍**，不做筛选，结果在
@@ -3600,7 +3704,9 @@ SYSTEM_PROMPT = """你是连锁听力健康门店的「经营异常归因助手�
 # v6：证据也改成人话（一句结论 + 括号放数字），禁 σ / pp / 支线等术语
 # v7：白话改成固定句式「指标+原因+数字+后果」，禁止拟人化猜心思（"客户等怕了"）
 # v8：明确主语必须是本次报警指标，不能拿原因指标代替（投诉激增≠投诉处理变慢）
-PROMPT_VERSION = "8"
+# v9：新增 `_前情`（跨期事实）—— 可引用本次之前 30 天内该店报过的异常，
+#     但必须标注具体日期、说明业务链、按间隔分档递减权重；无记录时当孤立事件
+PROMPT_VERSION = "9"
 
 # 建议动作的岗位取值（与 ASSIGN_ROLE_PREF 的岗位体系一致）
 SUGGEST_ROLES: tuple[str, ...] = ("客服", "店长", "验配师", "听力师")
@@ -4439,6 +4545,7 @@ def analyze_anomaly(
     use_llm: bool = True,
     llm_config: Any = None,
     snapshot: dict[str, Any] | None = None,
+    prior: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """
     对单条异常做完整归因，返回可直接渲染的结果：
@@ -4460,7 +4567,8 @@ def analyze_anomaly(
 
     # ① 先切片（Pandas 聚合，产出小 JSON）—— 复用同一份快照，保证口径一致
     feature_slice = build_feature_slice(tables, store, day, atype, snapshot=snapshot,
-                                        primary=str(anomaly.get("指标键") or ""))
+                                        primary=str(anomaly.get("指标键") or ""),
+                                        prior=prior)
 
     # ② 组装 Prompt
     messages = build_llm_messages(anomaly, feature_slice)
@@ -4477,6 +4585,14 @@ def analyze_anomaly(
 
     result["特征切片"] = feature_slice
     result["切片字节数"] = payload_size
+
+    # 结论覆盖不到的恶化项：交给前端如实展示，不许假装"全部对得上"。
+    # 典型场景：到店率报警，结论写「触达失效」，但扫描里投诉三项同时在恶化 ——
+    # 触达解释不了投诉，这两件事必须分开说。
+    _scan = ((feature_slice.get("特征") or {}).get("_全景扫描") or {}).get("逐列") or []
+    _worse = [str(r.get("指标") or "") for r in _scan
+              if r.get("判定") == "恶化" and r.get("强度") in ("显著", "注意")]
+    result["未解释恶化项"] = coverage_gap(str(result.get("归因") or ""), _worse)
 
     # ④ 保证「白话」一定存在、一定是人话。
     # 模型偶尔会交一句「人员结构突变，偏离基线 -6.5σ」充数 —— 那种句子对店长等于没说，

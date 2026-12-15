@@ -63,14 +63,20 @@ def fmt_value(value, unit: str) -> str:
 
 
 def fmt_baseline(value, unit: str) -> str:
+    """基线值的展示格式。
+
+    小数位必须和 `fmt_value` 完全一致 —— 这两个数在列表上是并排显示的
+    （「本期 16.9 件/百单 · 平时 14.23 件/百单」），位数不同会让眼球对不齐，
+    还会让人误以为"平时"比"本期"更精确，而这个精度差是假的。
+    """
     if _nan(value):
         return "基线不足"
     if unit == "pct":
         return f"{value:.1%}"
     if unit == "count":
-        return f"{value:.2f} 件"
+        return f"{value:.0f} 件"
     if unit == "rate":
-        return f"{value:.2f} 件/百单"
+        return f"{value:.1f} 件/百单"
     if unit == "day":
         return f"{value:.1f} 天"
     return f"{value:g}"

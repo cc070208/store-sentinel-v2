@@ -469,6 +469,10 @@ CSS = r"""
   .dt-title{ font-size:16px; font-weight:650; color:var(--v3-ink); line-height:1.35; }
   .dt-id{ font-size:11.5px; font-weight:400; color:#98A2B3; margin-left:6px;
           letter-spacing:.2px; }
+  /* 「连续第 N 天」：只给连报的问题加，单次异常不显示 —— 每条都挂个"第1天"是噪音 */
+  .dt-streak{ font-size:11px; font-weight:600; color:#A35C00; background:#FFF4E5;
+              border:1px solid #F6DFB3; border-radius:4px; padding:1px 6px;
+              margin-left:8px; vertical-align:1px; white-space:nowrap; }
   .dt-sub{ font-size:12.5px; color:var(--v3-sub); margin-top:3px; }
   .dt-right{ margin-left:auto; text-align:right; flex:0 0 auto; }
   .dt-delta{ font-size:23px; font-weight:700; line-height:1.15; letter-spacing:-.3px; }

@@ -21,7 +21,7 @@ from frontend.ui_components import cn_date, fmt_baseline, fmt_value, render_metr
 
 # 归因的大白话口径只有一份（engine/plain_cn.py 是纯字典，不拉 pandas）。
 # 前端只做展示，翻译这件事统一在后端做，飞书卡片和页面才不会两种说法。
-from engine.plain_cn import plain_cause, plain_term, fix_subject
+from engine.plain_cn import plain_cause, plain_term, plain_reason, fix_subject
 
 st.set_page_config(page_title="门店经营异常哨兵", layout="wide")
 ui_theme.inject()
@@ -574,7 +574,9 @@ def _status_strip(card: dict, detail: dict, status: str) -> None:
         "已忽略": ("#5B6472", "#F4F5F7", "#DDE1E6"),
     }.get(status, ("#5B6472", "#F4F5F7", "#DDE1E6"))
 
-    label = "处置耗时" if frozen else ("已等待" if assigned else "已报出")
+    # "已等待"容易被读成"客户在等"，实际计时的是责任人接了多久没动；
+    # "指派后已过"把主语说清楚，超时就是超时，不含糊。
+    label = "处置耗时" if frozen else ("指派后已过" if assigned else "已报出")
     if overdue:
         # 超时不到一天才把差额写出来；已经拖了几天的，再复述一遍"6 天 4 小时"
         # 只是把同一个数字念两遍，反而看不出重点。
@@ -643,7 +645,7 @@ def _post_mortem_form(card: dict, detail: dict, status: str, anchor: str) -> Non
     est = info.get("minutes")          # 字段名是 minutes，不是 waited_minutes
     st.caption(
         f"{card.get('type') or '异常'} · {anchor} · {status}"
-        + (f"　·　已等待约 {int(est)} 分钟，耗时会按「首次指派 → 提交」自动重算，不用你填"
+        + (f"　·　指派后已过约 {int(est)} 分钟，耗时会按「首次指派 → 提交」自动重算，不用你填"
            if est else ""))
 
     with st.form(key=f"pmform_{anchor}", clear_on_submit=False, border=False):
@@ -1266,8 +1268,9 @@ def _advice_block(adv: list, roles: list, cands: list, staff_all: list) -> None:
             best = max(pool, key=lambda c: float(c.get("得分") or 0))
             sid = str(best.get("员工编号") or "")
             nm = best.get("姓名") or name_by_id.get(sid) or sid
-            score = best.get("得分")
-            return f"{role} · {nm}" + (f"（{score} 分）" if score is not None else "")
+            # 只写岗位和人名。原来的「（53 分）」是推荐算法的内部打分，
+            # 满分多少、跟什么比都没说，店长只会读成"这人只有 53 分"。
+            return f"{role} · {nm}"
         others = all_by_role.get(role) or []
         if others:
             who = "、".join(str(s.get("姓名") or s.get("员工编号")) for s in others[:2])
@@ -1322,17 +1325,26 @@ def _verdict_note(att: dict) -> tuple[str, list[str]]:
         hit = [r for r in srows
                if r.get("判定") == "恶化" and r.get("强度") in ("显著", "注意")]
         clean = [r for r in srows if r.get("强度") == "持平"]
+        hit_names = [str(r.get("指标")) for r in hit]
         if hit:
-            names = "、".join(str(r.get("指标")) for r in hit)
-            line = (f"店里 {len(srows)} 项数据全查了一遍，只有「{names}」"
+            line = (f"店里 {len(srows)} 项数据全查了一遍，只有「{'、'.join(hit_names)}」"
                     f"这 {len(hit)} 项明显不对，另外 {len(clean)} 项都跟平时一样")
         else:
             line = (f"店里 {len(srows)} 项数据全查了一遍，没有一项明显不对"
                     f"（{len(clean)} 项跟平时一样）")
         if hit:
-            # 不用把「人员结构突变」这类系统原句再写一遍 —— 上一行已经是白话了，
-            # 这里再报一次术语，等于让店长重新卡一次。
-            line += " —— 和上面的结论对得上"
+            # 不能无条件写「对得上」：结论只解释了其中几项时，这句话就是假的，
+            # 店长会以为整盘都核对过了，从而放过另一条同时在恶化的线。
+            gap = [str(x) for x in (att.get("未解释恶化项") or []) if str(x) in hit_names]
+            ok = [n for n in hit_names if n not in gap]
+            if gap and ok:
+                line += (f" —— 其中「{'、'.join(ok)}」和上面的结论对得上，"
+                         f"但「{'、'.join(gap)}」这条还没解释，可能另有原因")
+            elif gap:
+                line += (f" —— 这 {len(gap)} 项上面的结论一项都没解释到，"
+                         f"多半还有另一件事同时在发生")
+            else:
+                line += " —— 和上面的结论对得上"
         notes.append(line)
 
     excl: list[str] = []
@@ -1346,7 +1358,7 @@ def _verdict_note(att: dict) -> tuple[str, list[str]]:
                          + ("每一条都同时变差，可能是几件事叠在一起"
                             if len(worse) >= len(checks)
                             else f'只有「{"、".join(str(w) for w in worse)}」这一条同时变差，'
-                                 "其他都排掉了"))
+                                 f"其余 {len(checks) - len(worse)} 条对不上"))
         elif miss:
             notes.append(f'{"、".join(str(m) for m in miss)} 这几项没数据，排不掉，'
                          "结论只能算参考")
@@ -1376,6 +1388,11 @@ def _more_panels(att: dict, card: dict, feat: dict, agg: dict,
         opts.append("业务研判")
     if cands:
         opts.append("候选人全表")
+    # 前情：本次之前该店报过的异常。只有真有记录才给入口 ——
+    # 空的时候单独开一个"无历史"面板，等于制造噪音。
+    prior = (att.get("特征切片") or {}).get("_前情") or {}
+    if int(prior.get("条数") or 0) > 0:
+        opts.append("历史异常")
     if card.get("reason"):
         opts.append("原始触发依据")
     if att.get("特征切片"):
@@ -1406,6 +1423,18 @@ def _more_panels(att: dict, card: dict, feat: dict, agg: dict,
                     else:
                         parts.append(str(x))
                 st.caption("已排除：" + "、".join(parts))
+    if "历史异常" in sel:
+        with st.container(border=True):
+            st.caption(f'{prior.get("窗口") or "近 30 天"}该店报过的异常（共 '
+                       f'{prior.get("条数")} 条）—— 跨期归因的事实依据，间隔越远权重越低')
+            for r in prior.get("记录") or []:
+                bits = [str(r.get("发生日") or "—"),
+                        f'距今 {r.get("距今天数")} 天',
+                        str(r.get("告警") or ""),
+                        f'{r.get("指标") or "—"} · {r.get("严重度") or "—"}']
+                if int(r.get("次数") or 1) > 1:
+                    bits.append(f'复发 {int(r["次数"])} 次')
+                st.caption(" · ".join(b for b in bits if b))
     if "原始触发依据" in sel:
         with st.container(border=True):
             st.caption(str(card.get("reason") or "—"))
@@ -1558,7 +1587,8 @@ def _action_rail(card: dict, detail: dict, att: dict, agg: dict, status: str,
                 st.markdown(
                     f'**{c.get("姓名") or _name_by_id.get(_sid) or _sid}**'
                     f'　{c.get("岗位") or ""}　'
-                    f'<span style="color:#1F7A3D;">{c.get("得分") or "—"} 分</span>'
+                    # 这里是"系统怎么排的"面板，分数要有量纲：0~100 的匹配度
+                    f'<span style="color:#1F7A3D;">匹配 {c.get("得分") or "—"}/100</span>'
                     + (f'<div class="dt-cap">{_html.escape(why)}</div>' if why else ""),
                     unsafe_allow_html=True)
             st.caption("表格见左侧「更多依据 → 候选人全表」")
@@ -1578,14 +1608,20 @@ def _action_rail(card: dict, detail: dict, att: dict, agg: dict, status: str,
 
     all_items, _ = _guard(api.get_anomalies, store, day, lookback)
     rows = (all_items or {}).get("items") or [card]
+    # 主责列显示姓名、协同列却显示 S01-T04 这种工号，同一张表两套叫法，发给店长
+    # 没人认得出是谁。这里统一翻成姓名，查不到的人退回工号，至少不丢信息。
+    _name_of = {str(s.get("员工编号")): str(s.get("姓名") or "")
+                for s in staff_all if s.get("员工编号")}
     csv_lines = ["异常编号,门店,日期,类型,严重度,规则,状态,主责,协同,触发依据"]
     for it in rows:
-        _team = it.get("assignee_team") or []
+        # assignee_team 从后端起就是"协同人"（不含主责），这里不要再切片猜顺序
+        _team = [str(x) for x in (it.get("assignee_team") or [])]
         vals = [it.get("id"), it.get("store_id"), it.get("day"), it.get("type"),
                 it.get("severity"), it.get("rule_code"), it.get("status"),
                 it.get("assignee_name") or it.get("assignee"),
-                "、".join(str(x) for x in _team[1:]),
-                str(it.get("reason") or "").replace(",", "，")]
+                "、".join(_name_of.get(x) or x for x in _team),
+                # 触发依据原文带 σ/基线，导出的是拿去开会和汇报的表，不能直出
+                plain_reason(str(it.get("reason") or "")).replace(",", "，")]
         csv_lines.append(",".join('"' + str(v or "").replace('"', "'") + '"' for v in vals))
     st.download_button("导出当日清单 CSV",
                        "\n".join(csv_lines).encode("utf-8-sig"),
@@ -1775,9 +1811,16 @@ def anomaly_card(card: dict, metrics_by_key: dict, expanded: bool = False) -> No
     parts.append(f"<b>{sev}</b>")
 
     status = str(card.get("status") or "待处理")
+    # 「连续第 N 天」只在连报 ≥2 天时出现。单次异常标个「第 1 天」纯属噪音，
+    # 而且会让真正需要关注的那条淹掉 —— 这些标签的价值在于稀缺。
+    _streak = int(card.get("streak_days") or 1)
+    streak_html = (
+        f'<span class="dt-streak" title="按自然日逐日相连计算，中间缺一天即视为中断；'
+        f'缺日可能是当天正常，也可能是当天没跑检测">连续第 {_streak} 天</span>'
+        if _streak >= 2 else "")
     st.markdown(
         f'<div class="dt-head"><div class="dt-bar {cls}"></div><div>'
-        f'<div class="dt-title">{card.get("type", "异常")}'
+        f'<div class="dt-title">{card.get("type", "异常")}{streak_html}'
         f'<span class="dt-id">{card.get("id", "")}</span></div>'
         f'<div class="dt-sub">{" · ".join(parts)}</div></div>'
         f'<div class="dt-right"><div class="dt-delta {cls}">{delta_txt}</div>'
@@ -2583,8 +2626,13 @@ def page_settings() -> None:
                     if uerr:
                         st.error(uerr)
                     else:
-                        st.session_state["flash"] = (
-                            "success", f'{out["msg"]}（入库后共 {out["rows_after"]} 行）')
+                        # 软提示（多余列、状态日期不自洽）不能吞掉：它们正是"传错表"
+                        # 或"口径不一致"最早的信号，只是还没到拒绝的程度。
+                        _warns = out.get("warnings") or []
+                        _msg = f'{out["msg"]}（入库后共 {out["rows_after"]} 行）'
+                        if _warns:
+                            _msg += f'；另有 {len(_warns)} 项提示：{_warns[0].get("规则")}'
+                        st.session_state["flash"] = ("success", _msg)
                         st.rerun()
 
     # ---- ④ AI 引擎 ----

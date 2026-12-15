@@ -33,15 +33,21 @@ CORE_TABLES: list[tuple[str, str, str]] = [
 
 def check(tables: dict[str, Any] | None,
           quality: dict[str, dict] | None = None,
-          sch_df=None) -> dict[str, Any]:
+          sch_df=None,
+          field_q: dict[str, dict] | None = None) -> dict[str, Any]:
     """
     返回 {"ok", "rows", "missing", "degraded", "summary"}。
 
     summary 是给侧边栏一句话用的：全通 → 「🟢 已就绪」；
     有缺 → 「数据不全，当前结论置信度降低」+ 缺哪几张。
+
+    field_q 是字段级校验的结果（validation.field_quality）。传它就相当于把
+    体检从"列在不在"下沉到"值对不对"—— 上面那三态只看结构，一个字段全填
+    "约30人" 照样显示 🟢 正常，那是假的好消息。
     """
     tables = tables or {}
     quality = quality or {}
+    field_q = field_q or {}
     rows: list[dict[str, Any]] = []
     missing: list[str] = []
     degraded: list[str] = []
@@ -65,6 +71,21 @@ def check(tables: dict[str, Any] | None,
             degraded.append(label)
         else:
             status, tag = "🟢 正常", "ok"
+
+        # 值级校验：结构齐全但值可能是脏的（列都在，值全是"约30人"）
+        fq = field_q.get(key) or {}
+        rate = fq.get("合格率")
+        if rate is not None and rate < 1:
+            bad_n = int(fq.get("不合格行数") or 0)
+            cols = "、".join(f"{k} {v}行"
+                            for k, v in (fq.get("问题字段") or {}).items())
+            extra = f"值校验 {rate * 100:.1f}%（{bad_n} 行：{cols}）"
+            note = f"{note}；{extra}" if note else extra
+            # 低于 98% 才升级成黄：个别行脏对均值影响有限，
+            # 全表一律飘黄，人就学会无视黄色了，那比不报更糟。
+            if rate < 0.98 and tag == "ok":
+                status, tag = "🟡 字段值异常", "warn"
+                degraded.append(label)
 
         # 覆盖区间：回答"这份数据到底到哪天"，比行数更有用
         span = ""

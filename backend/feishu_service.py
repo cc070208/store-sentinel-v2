@@ -27,9 +27,9 @@ from urllib.parse import quote
 # 卡片文案也用同一份大白话口径：异常依据是规则引擎产的，本体带 σ/基线 这类词，
 # 直接贴进群里等于让店长再看一遍天书。
 try:
-    from engine.plain_cn import plain_term, fix_subject
+    from engine.plain_cn import plain_term, plain_reason, fix_subject
 except ImportError:                                   # 以顶层模块方式导入时
-    from plain_cn import plain_term, fix_subject
+    from plain_cn import plain_term, plain_reason, fix_subject
 
 # 允许单独 import 本模块（跑脚本/发测试卡片）时也能读到 .env；
 # 不依赖调用方先去 import shared.database 顺带触发 load_dotenv
@@ -181,7 +181,8 @@ def alert_card(*, anomaly_id: str, store_id: str, day: str, type_: str,
                recommend_id: str = "", recommend_name: str = "",
                status: str = "待处理", web_path: str = "/",
                link_mode: bool = False, advice: str = "",
-               team_text: str = "", plain: str = "") -> dict:
+               team_text: str = "", plain: str = "",
+               streak_days: int = 1) -> dict:
     """高危告警卡片：三个按钮（指派 / 忽略 / 去 Web 端）。
 
     业务口径是 T-1：门店闭店后才能汇总完整数据，所以文案一律写"昨日"，
@@ -193,7 +194,9 @@ def alert_card(*, anomaly_id: str, store_id: str, day: str, type_: str,
     _val = fmt_value(value, unit) if value is not None else ""
     headline = f"{store_id} 门店昨日{type_} {_val}".strip()
     if _gap and _gap != "基本没变":
-        headline += f"，比平时{_gap.replace('多 ', '多').replace('少 ', '少')}"
+        # 不要再把"多 /少"后面的空格删掉：拼出来是"比平时少46.4 个百分点"，
+        # 中文和数字挤在一起，群里一眼扫过去容易看错小数点。
+        headline += f"，比平时{_gap}"
     elif _pct:
         headline += f"（偏离平时 {_pct}）"
     if advice:
@@ -202,7 +205,9 @@ def alert_card(*, anomaly_id: str, store_id: str, day: str, type_: str,
 
     lines = [
         f"**{headline}**",
-        f"**经营日**：{day}　**严重度**：{severity}　`{anomaly_id}`",
+        # 连报 ≥2 天才标出来：群里每天一条"第 1 天"会把真正的慢性问题淹掉
+        (f"**经营日**：{day}　**严重度**：{severity}　`{anomaly_id}`"
+         + (f"　**连续第 {int(streak_days)} 天**" if int(streak_days or 1) >= 2 else "")),
     ]
     # 群里第一眼要看到"到底怎么回事"，所以大白话放在触发依据前面；
     # 触发依据是复核用的数字，往下放一行。
@@ -210,7 +215,10 @@ def alert_card(*, anomaly_id: str, store_id: str, day: str, type_: str,
         # 模型偶尔会把报警主语写错（投诉激增写成"投诉处理变慢"），
         # 进群前按本次告警类型纠正，和页面结论条保持同一句话。
         lines.append(f"**最可能的原因**：{fix_subject(plain, type_)}")
-    lines.append(f"**触发依据**：{reason}")
+    # 原文里的 σ 是给复核报警线的人看的，群里没人看得懂；洗完还可能只剩空串
+    _reason = plain_reason(reason)
+    if _reason:
+        lines.append(f"**触发依据**：{_reason}")
     if value is not None or baseline is not None:
         # 不写「偏离 -6%」这种要二次换算的写法：直接说"平时多少、差多少"
         lines.append(f"**昨天** {fmt_value(value, unit)}　**平时** {fmt_value(baseline, unit)}"
@@ -340,7 +348,7 @@ def daily_card(*, store_id: str, day: str, metrics: list[dict],
         # 这时只写"有 1 件事"却不说是哪件，等于让店长自己去翻 —— 用异常本身的依据补一行。
         for a in alarms[:2]:
             # 异常依据来自规则引擎，里面可能带 σ/基线 这类词，先过一遍大白话口径
-            reason = _clip(plain_term(str(a.get("reason") or "")), 64)
+            reason = _clip(plain_reason(str(a.get("reason") or "")), 64)
             line = f"⚠️ **{a.get('type') or '经营异常'}**"
             if reason:
                 line += f"　—　{reason}"
@@ -392,7 +400,7 @@ def urge_card(*, anomaly_id: str, store_id: str, day: str, type_: str,
             _md(f"**异常**：{type_}　`{anomaly_id}`\n"
                 f"**处理组**：{assignee}\n"
                 f"**指派时间**：{assigned_at}\n"
-                f"**已等待**：{waited_minutes} 分钟（阈值 30 分钟）"
+                f"**指派后已过**：{waited_minutes} 分钟（阈值 30 分钟）"
                 + ("\n**催办对象**：以上主责，协同仅知会" if "协同" in assignee else "")),
             {"tag": "action", "actions": [
                 _btn("去 Web 端处理", "primary", url=entry_url(web_path)),
