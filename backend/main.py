@@ -50,7 +50,7 @@ from shared.database import (DATABASE_URL, SessionLocal, engine, get_db, init_db
 from shared.models import (
     AccessLog, AnomalyLog, Appointment, Approval, Complaint, DailyReport, Delivery,
     Disposition, Employee, Experience, FeishuEvent, FeishuMessage, LlmConfigRow,
-    PostMortem, Roster, ThresholdApply, UploadLog,
+    LlmStoreKey, PostMortem, Roster, ThresholdApply, UploadLog,
 )
 
 try:                                    # 作为包导入（uvicorn backend.main:app）
@@ -106,12 +106,13 @@ ACTION_TO_STATUS = {
     "已忽略": "已忽略",          # 必须写理由
     "退回": "待处理",
     "撤销指派": "待处理",
+    "退回重做": "已指派",   # 总部抽查后打回原处理人重做（reopen），不是全量前置审批
     "反馈": None,
     "备注": None,
     "处理记录": None,            # 处理进展留痕，不改状态
 }
 # 这几个动作等于"放弃处置"或"打回别人"，没有理由就无法追责
-REASON_REQUIRED = {"已忽略", "退回", "验收不通过"}
+REASON_REQUIRED = {"已忽略", "退回", "验收不通过", "退回重做"}
 CLOSED_PREFIX = ("已完成", "已忽略")
 DEFAULT_THRESHOLDS = {
     "z_warn": 3.0, "z_critical": 4.0, "arrival_floor": 0.55,
@@ -138,9 +139,20 @@ TRUST_CF_ACCESS = (os.getenv("TRUST_CLOUDFLARE_ACCESS") or "").strip().lower() \
     in ("1", "true", "yes", "on")
 CF_EMAIL_HEADER = "Cf-Access-Authenticated-User-Email"
 ROLE_LABEL = {"store_manager": "店长", "regional": "区域经理",
-              "auditor": "审计", "hq": "总部", "general_manager": "总经理"}
+              "auditor": "审计", "hq": "总经理", "sysadmin": "系统管理员",
+              "general_manager": "总经理"}
 ROLE_SCOPE = {"store_manager": "own", "regional": "all", "auditor": "all",
-              "hq": "all", "general_manager": "all"}
+              "hq": "all", "sysadmin": "all", "general_manager": "all"}
+# 业务角色 vs 系统角色：成熟方案（Stripe / keel）都把"看经营数据"和"配系统"
+# 分开授权。总经理管例外和规则，系统管理员管通道和数据，谁都别越界。
+SYSADMIN_ROLES = {"sysadmin"}
+BUSINESS_WRITE_ROLES = {"store_manager", "hq", "general_manager"}
+OPS_WRITE_ROLES = {"sysadmin", "hq"}
+# 数据上传与 AI 引擎：开放给系统管理员、总部与**店长**（店长上传只能写本店，
+# 越店行在上传接口里逐行拦截；AI 引擎是全局配置，按用户要求对店长放开）
+DATA_UPLOAD_ROLES = OPS_WRITE_ROLES | {"store_manager"}
+# AI 引擎配置（含按门店 Key）只给系统管理员：店长之前能改全局 AI 属权限过宽
+AI_CONFIG_ROLES = set(SYSADMIN_ROLES)
 # 阈值数值的设置权只在这两个角色手里；店长只有申请权。
 THRESHOLD_DECIDERS = ("hq", "general_manager")
 THRESHOLD_DIRECTIONS = ("放宽报警线", "收紧报警线", "调整其他参数")
@@ -223,6 +235,15 @@ def _visible_stores(user: dict) -> list[str]:
         own = str(user.get("store_id") or "")
         return [s for s in ids if s == own]
     return ids
+
+
+def _require_role(user: dict, roles: set[str], what: str) -> None:
+    """按角色拦截写操作。只靠前端藏菜单不是权限，接口裸调照样能改。"""
+    role = str(user.get("role") or "")
+    if role not in roles:
+        raise HTTPException(
+            status_code=403,
+            detail=f"{ROLE_LABEL.get(role, role)}无权{what}")
 
 
 def _require_store(store: str, user: dict) -> None:
@@ -519,6 +540,19 @@ def _staff_names(store: str) -> dict[str, str]:
     except Exception:                      # 没建表 / 没迁移时退回工号显示
         return {}
     return {str(r[0]): str(r[1]) for r in rows if r[0] and r[1]}
+
+
+@lru_cache(maxsize=16)
+def _staff_posts(store: str) -> dict[str, str]:
+    """工号 -> 岗位（店长/听力师/验配师/客服），用来把建议动作落到人头。"""
+    try:
+        with engine.connect() as conn:
+            rows = conn.execute(
+                text("SELECT staff_id, post FROM dim_staff WHERE store_id=:s"),
+                {"s": store}).fetchall()
+    except Exception:
+        return {}
+    return {str(r[0]): str(r[1] or "") for r in rows if r[0]}
 
 
 def _split_team(raw) -> list[str]:
@@ -941,6 +975,9 @@ class AssignRequest(BaseModel):
     role: str = Field(default="", max_length=24)
     reason: str = Field(default="", max_length=255)
     expected_status: str | None = Field(default=None, max_length=16)
+    # 指派时给每人写定的动作（工号 -> 动作）：可以用系统推荐，也可以自己写。
+    # 飞书指派卡片按这个逐人展示；为空的人退回按岗位自动匹配建议动作。
+    actions: dict[str, str] = Field(default_factory=dict)
 
     @field_validator("assignee")
     @classmethod
@@ -1019,8 +1056,8 @@ def bootstrap(store: str | None = None,
 @app.post("/api/reload")
 def reload_cache(user: dict = Depends(current_user)) -> dict:
     """清缓存重算。之前无认证，任何人可反复调用逼系统重算 —— 既越权也可当 DoS 用。"""
-    if user["role"] not in ("hq", "general_manager"):
-        raise HTTPException(status_code=403, detail="只有总部/总经理可清缓存")
+    if user["role"] not in OPS_WRITE_ROLES:
+        raise HTTPException(status_code=403, detail="只有总经理/系统管理员可清缓存")
     _dataset.cache_clear()
     _snapshot.cache_clear()
     _staff_names.cache_clear()      # 补录/改名后不重启也能生效
@@ -1035,7 +1072,7 @@ def backfill_anomalies(store: str, days: int = 30,
     不补历史，前情永远是空的：前情读的是 t_anomaly_log，而它只记「那天跑过检测」的
     结果。这里把过去 N 天补算一遍，让归因能看到"之前报过什么"。
     """
-    if user["role"] not in ("hq", "general_manager"):
+    if user["role"] not in OPS_WRITE_ROLES:
         raise HTTPException(status_code=403, detail="只有总部/总经理可回补历史异常")
     _require_store(store, user)
     written = _backfill_anomalies(store, max(1, min(int(days), 90)))
@@ -1090,7 +1127,7 @@ def anomaly_detail(anomaly_id: str, store: str, day: str | None = None,
     raw = next(a for a in anomalies if str(a.get("异常编号")) == anomaly_id)
 
     tables, _ = _dataset(store)
-    cfg = _llm_cfg()
+    cfg = _llm_cfg(store)
     # 前情先查：它要参与缓存指纹，否则补录了历史异常之后，旧归因永远不会失效
     prior = _prior_anomalies(store, snap["day"])
     prior_key = (len(prior), max((str(p.get("发生日") or "") for p in prior), default=""))
@@ -1122,10 +1159,20 @@ def anomaly_detail(anomaly_id: str, store: str, day: str | None = None,
         hist = pd.read_sql(
             text("SELECT * FROM t_disposition WHERE anomaly_id = :a ORDER BY id"),
             conn, params={"a": anomaly_id})
+    def _load_actions(raw) -> dict:
+        if not raw:
+            return {}
+        try:
+            val = json.loads(raw) if isinstance(raw, str) else raw
+            return {str(k): str(v) for k, v in val.items()} if isinstance(val, dict) else {}
+        except Exception:
+            return {}
+
     trail = [{
         # 秒级足够（审计看的是"谁在什么时候动了什么"），微秒只让列表更难读
         "at": str(r.get("at") or "")[:19], "action": r.get("action"), "owner": r.get("owner"),
         "team": _split_team(r.get("owner_team")) or ([str(r.get("owner"))] if r.get("owner") else []),
+        "actions": _load_actions(r.get("person_actions")),
         "reason": r.get("reason"), "status_before": r.get("status_before"),
         "status_after": r.get("status_after"),
     } for r in hist.to_dict("records")]
@@ -1210,6 +1257,8 @@ def anomaly_detail(anomaly_id: str, store: str, day: str | None = None,
             "assignee_name": _names.get(str(latest.get("owner") or ""), ""),
             "team": team,
             "team_text": _team_text(store, team, meta),
+            # 最近一次指派时给每个人写的动作（工号 -> 动作）
+            "actions": latest.get("actions") or {},
             "at": first.get("at"),
             "minutes": waited,
             "timeout": bool(waited is not None and waited > 30
@@ -1548,6 +1597,8 @@ def _nonrec_reason_hint(store: str, day: str | None, anomaly_id: str,
 def assign_anomaly(anomaly_id: str, body: AssignRequest, store: str, day: str,
                    db: Session = Depends(get_db),
                    user: dict = Depends(current_user)) -> dict:
+    # 指派是店长的活；总经理只看和复核，系统管理员不碰业务处置
+    _require_role(user, {"store_manager"}, "指派责任人")
     _require_store(store, user)
     if store not in _store_ids():
         raise HTTPException(status_code=404, detail=f"门店 {store} 不存在")
@@ -1597,10 +1648,18 @@ def assign_anomaly(anomaly_id: str, body: AssignRequest, store: str, day: str,
         role = next((str(s.get("岗位") or "") for s in roster
                      if s["员工编号"] == owner), "")
 
+    # 每人动作：只认处理组里的人，单条截到 200 字；空串当没写（发卡时用推荐动作）
+    actions_clean: dict[str, str] = {}
+    for sid, txt in (body.actions or {}).items():
+        sid_s, txt_s = str(sid or "").strip(), str(txt or "").strip()[:160]
+        if sid_s in team and txt_s:
+            actions_clean[sid_s] = txt_s
+
     return _write_disposition(db, anomaly_id, store, day, "已指派",
                               owner, role, body.reason,
                               expected=body.expected_status, team=team,
-                              operator=str(user.get("name") or user.get("email") or ""))
+                              operator=str(user.get("name") or user.get("email") or ""),
+                              actions=actions_clean)
 
 
 @app.get("/api/dispositions")
@@ -1626,7 +1685,8 @@ def _write_disposition(db: Session, anomaly_id: str, store: str, day: str,
                        action: str, owner: str, role: str, reason: str,
                        expected: str | None = None,
                        team: list[str] | None = None,
-                       operator: str = "") -> dict:
+                       operator: str = "",
+                       actions: dict[str, str] | None = None) -> dict:
     """所有处置动作的唯一写入口：写 t_disposition + 同步 t_anomaly_log.status。
 
     expected 是乐观锁：页面渲染时看到的状态。两个浏览器同时操作时，
@@ -1665,7 +1725,7 @@ def _write_disposition(db: Session, anomaly_id: str, store: str, day: str,
     # 完成/忽略/反馈：调用方不传 owner 时用服务端最新的处理人。
     # 页面那份是渲染时的快照，并发下会和真实处理人对不上，写成"别人完成"的假记录。
     if action in ("已完成", "已忽略", "反馈", "备注", "处理记录",
-                  "上报完成", "验收通过", "验收不通过") and not owner and prev:
+                  "上报完成", "验收通过", "验收不通过", "退回重做") and not owner and prev:
         owner = prev.owner or ""
 
     # 状态没变就别记一条「已指派 → 已指派」：审计日志里这种记录只会让人以为
@@ -1683,10 +1743,24 @@ def _write_disposition(db: Session, anomaly_id: str, store: str, day: str,
         team = [owner]
     prev_team = _split_team(prev.owner_team if prev else None) or (
         [prev_owner] if prev_owner else [])
+    # 每人动作只认处理组里的人；空串当没写。同一批人但动作改了也算有效调整。
+    if action == "已指派":
+        actions = {str(k): str(v).strip()[:160] for k, v in (actions or {}).items()
+                   if str(k).strip() in team and str(v).strip()}
+    else:
+        actions = {}
+    try:
+        prev_actions = (json.loads(prev.person_actions)
+                        if (prev is not None and prev.person_actions) else {})
+    except Exception:
+        prev_actions = {}
+    if not isinstance(prev_actions, dict):
+        prev_actions = {}
     noop = False
     if action in ("已指派", "已完成", "已忽略"):
         noop = (after == before) and (prev_owner == (owner or "")) and (
-            set(prev_team) == set(team) if action == "已指派" else True)
+            set(prev_team) == set(team) and actions == prev_actions
+            if action == "已指派" else True)
     elif action in ("退回", "撤销指派"):
         noop = (before == "待处理")
     elif action == "上报完成":
@@ -1707,37 +1781,38 @@ def _write_disposition(db: Session, anomaly_id: str, store: str, day: str,
                       # 只有指派动作需要记处理组；完成/忽略沿用上一条的主责即可，
                       # 否则同一条异常会出现"N 个版本的团队"，全局统计要额外去重。
                       owner_team=(json.dumps(team, ensure_ascii=False)
-                                  if action == "已指派" and team else None),
+                                  if action in ("已指派", "退回重做") and team else None),
+                      person_actions=(json.dumps(actions, ensure_ascii=False)
+                                      if action == "已指派" and actions else None),
                       status_before=before, status_after=after, at=datetime.now())
     db.add(rec)
 
     log = db.scalars(select(AnomalyLog).where(AnomalyLog.anomaly_id == anomaly_id).limit(1)).first()
     if log is None:
         db.add(AnomalyLog(anomaly_id=anomaly_id, store_id=store, biz_date=day, status=after))
-    elif expected and str(expected).strip():
-        # 这里是并发正确性的关键：不能"先 SELECT 判断再 UPDATE"——
-        # 两个人会在对方提交前都读到旧状态，双双通过检查（实测发生过）。
-        # 用一条带 WHERE status=expected 的 UPDATE 做原子占位：
-        # SQLite 对同一条语句加写锁，只有一个人能改到行，另一个 rowcount=0。
+    else:
+        # 并发保护用「刚读到的日志状态」做 CAS，而不是拿页面 expected 去比日志：
+        # 页面期望状态来自处置记录（最新 status_after），t_anomaly_log.status
+        # 可能因历史回填与处置记录不同步。拿 expected 比日志会让每次操作都
+        # 409，提示还自相矛盾（「看到的是已指派，实际是已指派」）。
+        log_status = str(log.status or "").strip()
+        cond = (AnomalyLog.status == log_status) if log_status else AnomalyLog.status.is_(None)
         res = db.execute(
             update(AnomalyLog)
-            .where(AnomalyLog.anomaly_id == anomaly_id,
-                   AnomalyLog.status == str(expected).strip())
+            .where(AnomalyLog.anomaly_id == anomaly_id, cond)
             .values(status=after))
         if res.rowcount == 0:
             db.rollback()
             raise HTTPException(
                 status_code=409,
-                detail=(f"这条异常刚被别人改过：你看到的是「{expected}」，"
-                        f"现在实际是「{before}」。已为你刷新，请确认最新状态后再操作。"))
-    else:
-        log.status = after
+                detail="这条异常刚被别人改过，请刷新后再操作。")
     db.commit()
     db.refresh(rec)
     out = _clean({
         "ok": True, "id": rec.id, "anomaly_id": rec.anomaly_id, "action": rec.action,
         "owner": rec.owner, "team": team, "status_before": rec.status_before,
         "status_after": rec.status_after, "at": rec.at,
+        "actions": actions,
     })
 
     # ---- 飞书处置同步：指派 / 撤销都发到群 ----
@@ -1746,7 +1821,7 @@ def _write_disposition(db: Session, anomaly_id: str, store: str, day: str,
     try:
         out["feishu"] = _sync_disposition_to_feishu(
             db, anomaly_id, store, day, action, owner, team, reason,
-            operator=operator,
+            operator=operator, actions=actions,
         )
     except fs.GroupNotBound as exc:
         # 门店没绑群不是错误，是不该发 —— 处置照样成功，只是不播报
@@ -1756,10 +1831,78 @@ def _write_disposition(db: Session, anomaly_id: str, store: str, day: str,
     return out
 
 
+def _advice_for_card(anomaly_id: str, store: str, day: str) -> tuple[list[str], list[str]]:
+    """取这条异常的建议动作 + 建议岗位，供指派卡片写清「每个人该做什么」。
+
+    优先复用详情页刚算过并缓存的那份（同一 anomaly/门店/日期），
+    页面和飞书卡片说的必须是同一套建议；没缓存时才用规则引擎现算，
+    不为了发卡去调模型（指派接口不能因此变慢或失败）。
+    """
+    for key, val in list(_ATTRIBUTION_CACHE.items()):
+        if (len(key) >= 3 and key[0] == anomaly_id and key[1] == store
+                and str(key[2]) == str(day) and isinstance(val, dict)):
+            return (val.get("建议") or [], val.get("建议岗位") or [])
+    try:
+        snap = _build_snapshot(store, day, 7)
+        thr = snap["thresholds"]
+        params_key = json.dumps(thr, sort_keys=True, ensure_ascii=False)
+        anomalies, raw_snap = _snapshot(store, snap["day"], 7, params_key)
+        raw = next((a for a in anomalies if str(a.get("异常编号")) == anomaly_id), None)
+        if raw is None:
+            return [], []
+        tables, _ = _dataset(store)
+        att = al.analyze_anomaly(tables, raw, use_llm=False, snapshot=raw_snap)
+        return (att.get("建议") or [], att.get("建议岗位") or [])
+    except Exception:
+        return [], []
+
+
+def _person_actions(store: str, owner: str, team: list[str],
+                    advice: list[str], roles: list[str],
+                    overrides: dict[str, str] | None = None) -> list[dict]:
+    """把「建议动作」落到被指派的每个人头上。
+
+    优先用店长在指派弹窗里给这个人写的动作（overrides，可用推荐也可自己写）；
+    没写的按岗位精确匹配，匹配不到再按剩余建议顺序补位。主责排第一。
+    """
+    names = _staff_names(store)
+    posts = _staff_posts(store)
+    overrides = overrides or {}
+    ids = [owner] + [t for t in (team or []) if t and t != owner]
+    unused = list(range(len(advice)))
+    picked: dict[int, int | None] = {}
+    for idx, pid in enumerate(ids):
+        if str(overrides.get(pid) or "").strip():
+            picked[idx] = None
+            continue
+        post = posts.get(pid, "")
+        hit = next((i for i in unused
+                    if i < len(roles) and post and str(roles[i]) == post), None)
+        if hit is not None:
+            unused.remove(hit)
+            picked[idx] = hit
+        else:
+            picked[idx] = None
+    out = []
+    for idx, pid in enumerate(ids):
+        custom = str(overrides.get(pid) or "").strip()
+        i = picked.get(idx)
+        if i is None and not custom and unused:
+            i = unused.pop(0)
+        out.append({
+            "name": names.get(pid, "") or pid or "未登记",
+            "post": posts.get(pid, ""),
+            "action": custom or (str(advice[i]) if i is not None and i < len(advice) else ""),
+            "lead": idx == 0,
+        })
+    return out
+
+
 def _sync_disposition_to_feishu(db: Session, anomaly_id: str, store: str,
                                 day: str, action: str, owner: str,
                                 team: list[str], reason: str,
-                                operator: str = "") -> dict:
+                                operator: str = "",
+                                actions: dict[str, str] | None = None) -> dict:
     """指派 → 发卡；撤销指派 → 真撤回原消息或发覆盖声明。
 
     开关 `FEISHU_SYNC_DISPOSITION=false` 可关掉，默认开。
@@ -1774,11 +1917,15 @@ def _sync_disposition_to_feishu(db: Session, anomaly_id: str, store: str,
     team_names = [names.get(x, "") or x for x in (team or [])] or [owner_name]
 
     if action == "已指派":
+        adv, roles = _advice_for_card(anomaly_id, store, day)
+        people = _person_actions(store, owner, team or [], adv, roles,
+                                 overrides=actions or {})
         card = fs.assignment_card(
             anomaly_id=anomaly_id, store_id=store, day=day,
             type_=_anomaly_type(db, anomaly_id) or "经营异常",
             owner_name=owner_name, team_names=team_names,
             operator=operator, reason=reason,
+            person_actions=people,
         )
         sent = fs.deliver(card, store_id=store)
         msg_id = str(sent.get("message_id") or "")
@@ -1872,6 +2019,8 @@ class DispositionRequest(BaseModel):
 @app.post("/api/dispositions")
 def create_disposition(body: DispositionRequest, db: Session = Depends(get_db),
                        user: dict = Depends(current_user)) -> dict:
+    # 处置动作（完成/忽略/退回）归店长；总部复核走 /api/hq/review 单独通道
+    _require_role(user, {"store_manager"}, "处置异常")
     _require_store(body.store_id, user)
     if body.action not in ACTION_TO_STATUS:
         raise HTTPException(status_code=422, detail=f"action 必须是 {sorted(ACTION_TO_STATUS)}")
@@ -2335,6 +2484,8 @@ def upload_spec(user: dict = Depends(current_user)) -> dict:
 async def upload(table: str = Form(...), file: UploadFile = File(...),
                  operator: str = Form(default=""),
                  user: dict = Depends(current_user)) -> dict:
+    # 店长也可上传本店数据（下方逐行校验只允许本店门店编号）
+    _require_role(user, DATA_UPLOAD_ROLES, "上传业务数据")
     spec = UPLOAD_SPEC.get(table)
     if spec is None:
         raise HTTPException(status_code=422, detail=f"未知表 {table}")
@@ -2461,11 +2612,47 @@ def _llm_row():
             "FROM t_llm_config WHERE id = 1")).first()
 
 
-def _llm_cfg():
-    """有 key 且已启用才返回配置，否则 None —— 归因会自动退回规则引擎。"""
+def _mask_key(key: str) -> str:
+    return ("…" + key[-4:]) if len(key) > 8 else ("已配置" if key else "")
+
+
+def _llm_store_key(store_id: str | None) -> str:
+    """门店独立 Key；没有则返回空串。表不存在（未跑迁移）时静默回退默认。"""
+    sid = str(store_id or "").strip().upper()
+    if not sid:
+        return ""
+    try:
+        with engine.connect() as conn:
+            r = conn.execute(text(
+                "SELECT api_key FROM t_llm_store_key WHERE store_id = :s"),
+                {"s": sid}).first()
+        return str((r[0] if r else "") or "").strip()
+    except Exception:
+        return ""
+
+
+def _llm_key_for(store_id: str | None = None) -> tuple[str, str]:
+    """返回 (key, 来源)：优先级 门店独立 Key > 环境变量 > 全店默认(数据库)。"""
+    sk = _llm_store_key(store_id)
+    if sk:
+        return sk, "store"
+    env_key = (os.getenv("SENTINEL_LLM_KEY") or "").strip()
+    if env_key:
+        return env_key, "env"
+    row = _llm_row()
+    key = (row[3] if row and row[3] else "") or ""
+    return key, ("database" if key else "none")
+
+
+def _llm_cfg(store_id: str | None = None):
+    """有 key 且已启用才返回配置，否则 None —— 归因会自动退回规则引擎。
+
+    store_id 传入时先看该门店是否配了独立 Key；没配就用全店默认 Key。
+    provider / base_url / model 与“是否启用”全局统一，不按门店拆。
+    """
     env_key = (os.getenv("SENTINEL_LLM_KEY") or "").strip()
     row = _llm_row()
-    key = env_key or ((row[3] if row else "") or "")
+    key, _src = _llm_key_for(store_id)
     enabled = True if env_key else bool(row and int(row[4] or 0))
     if not key or not enabled:
         return None
@@ -2484,10 +2671,41 @@ def _llm_cfg():
 
 @app.get("/api/llm/config")
 def llm_get(user: dict = Depends(current_user)) -> dict:
+    _require_role(user, AI_CONFIG_ROLES, "查看模型配置")
     row = _llm_row()
     env_key = (os.getenv("SENTINEL_LLM_KEY") or "").strip()
     key = env_key or ((row[3] if row else "") or "")
-    mask = ("…" + key[-4:]) if len(key) > 8 else ("已配置" if key else "")
+    mask = _mask_key(key)
+    store_rows: dict[str, dict] = {}
+    try:
+        with engine.connect() as conn:
+            for r in conn.execute(text(
+                    "SELECT store_id, api_key, updated_by, updated_at "
+                    "FROM t_llm_store_key")):
+                store_rows[str(r[0])] = {
+                    "api_key": str(r[1] or ""), "updated_by": r[2] or "",
+                    "updated_at": r[3] or ""}
+    except Exception:
+        pass
+    stores = []
+    try:
+        with engine.connect() as conn:
+            for r in conn.execute(text(
+                    "SELECT store_id, name FROM dim_store ORDER BY store_id")):
+                sid = str(r[0])
+                own = store_rows.get(sid) or {}
+                own_key = str(own.get("api_key") or "")
+                stores.append({
+                    "store_id": sid, "name": r[1] or "",
+                    "has_key": bool(own_key),
+                    "key_mask": _mask_key(own_key),
+                    "updated_by": own.get("updated_by") or "",
+                    "updated_at": own.get("updated_at") or "",
+                    "source": "store" if own_key else ("env" if env_key else
+                              ("database" if key else "none")),
+                })
+    except Exception:
+        pass
     return {
         "provider": (row[0] if row and row[0] else "deepseek"),
         "base_url": (row[1] if row and row[1] else ""),
@@ -2501,6 +2719,7 @@ def llm_get(user: dict = Depends(current_user)) -> dict:
         "source": ("env" if env_key else ("database" if key else "none")),
         "updated_at": (row[5] if row else ""),
         "usable": _llm_cfg() is not None,
+        "stores": stores,
     }
 
 
@@ -2546,7 +2765,7 @@ def jobs_set_flag(body: JobFlagIn, user: dict = Depends(current_user)) -> dict:
     if role == "store_manager":
         if not mine or store != mine:
             raise HTTPException(status_code=403, detail="店长只能修改自己门店的推送开关")
-    elif role not in ("hq", "general_manager"):
+    elif role not in OPS_WRITE_ROLES:
         raise HTTPException(status_code=403, detail="没有修改推送开关的权限")
     if store not in allowed:
         raise HTTPException(status_code=403, detail=f"{store} 未接入群推送，无需设置开关")
@@ -2563,8 +2782,7 @@ def jobs_set_flag(body: JobFlagIn, user: dict = Depends(current_user)) -> dict:
 @app.put("/api/llm/config")
 def llm_put(body: LlmConfigIn, db: Session = Depends(get_db),
             user: dict = Depends(current_user)) -> dict:
-    if user["role"] != "hq":
-        raise HTTPException(status_code=403, detail="只有总部角色可以修改模型配置")
+    _require_role(user, AI_CONFIG_ROLES, "修改模型配置")
     row = db.get(LlmConfigRow, 1)
     if row is None:
         row = LlmConfigRow(id=1)
@@ -2587,10 +2805,9 @@ def llm_put(body: LlmConfigIn, db: Session = Depends(get_db),
 
 
 @app.post("/api/llm/test")
-def llm_test(user: dict = Depends(current_user)) -> dict:
-    if user["role"] not in ("hq", "regional", "auditor"):
-        raise HTTPException(status_code=403, detail="只有总部/区域/审计可以测试模型连接")
-    cfg = _llm_cfg()
+def llm_test(store: str | None = None, user: dict = Depends(current_user)) -> dict:
+    _require_role(user, AI_CONFIG_ROLES, "测试模型连接")
+    cfg = _llm_cfg(store)
     if cfg is None:
         raise HTTPException(status_code=400, detail="尚未配置 Key 或未启用")
     try:
@@ -2605,6 +2822,53 @@ def llm_test(user: dict = Depends(current_user)) -> dict:
         "tokens": getattr(res, "total_tokens", None),
         "msg": str(getattr(res, "message", "") or getattr(res, "reply", ""))[:200],
     }
+
+
+class LlmStoreKeyIn(BaseModel):
+    store_id: str = Field(min_length=1, max_length=16)
+    api_key: str = Field(min_length=1, max_length=256)
+
+
+@app.put("/api/llm/store_key")
+def llm_store_key_put(body: LlmStoreKeyIn, db: Session = Depends(get_db),
+                      user: dict = Depends(current_user)) -> dict:
+    """系统管理员为指定门店配置独立 API Key（覆盖全店默认）。"""
+    _require_role(user, AI_CONFIG_ROLES, "配置门店 API Key")
+    sid = str(body.store_id or "").strip().upper()
+    key = str(body.api_key or "").strip()
+    if len(key) < 8:
+        raise HTTPException(status_code=422, detail="API Key 至少 8 位")
+    with engine.connect() as conn:
+        ok = conn.execute(text(
+            "SELECT 1 FROM dim_store WHERE store_id = :s"), {"s": sid}).first()
+    if not ok and sid not in _store_ids():
+        raise HTTPException(status_code=422, detail=f"门店 {sid} 不存在")
+    row = db.get(LlmStoreKey, sid)
+    if row is None:
+        row = LlmStoreKey(store_id=sid)
+        db.add(row)
+    row.api_key = key
+    row.updated_by = str(user.get("email") or "")
+    row.updated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    db.commit()
+    _clear_attribution_cache()      # Key 变了，该门店旧归因缓存全部失效
+    return {"ok": True, "store_id": sid, "msg": f"{sid} 已保存独立 API Key",
+            "usable": _llm_cfg(sid) is not None}
+
+
+@app.delete("/api/llm/store_key/{store_id}")
+def llm_store_key_del(store_id: str, db: Session = Depends(get_db),
+                      user: dict = Depends(current_user)) -> dict:
+    """清除门店独立 Key，回退使用全店默认 Key。"""
+    _require_role(user, AI_CONFIG_ROLES, "清除门店 API Key")
+    sid = str(store_id or "").strip().upper()
+    row = db.get(LlmStoreKey, sid)
+    if row is None:
+        return {"ok": True, "store_id": sid, "msg": f"{sid} 本来就使用全店默认 Key"}
+    db.delete(row)
+    db.commit()
+    _clear_attribution_cache()
+    return {"ok": True, "store_id": sid, "msg": f"{sid} 已清除独立 Key，回退全店默认"}
 
 
 # ============================================================
@@ -2698,11 +2962,11 @@ def ask_anomaly(anomaly_id: str, body: AskRequest, store: str, day: str | None =
     scope_hint = (f"当前身份只能查看门店：{'、'.join(visible)}。"
                   if len(visible) <= 1 else
                   f"当前身份可查看门店：{'、'.join(visible)}。")
-    cfg = _llm_cfg()
+    cfg = _llm_cfg(store)
     if cfg is None:
         raise HTTPException(
             status_code=400,
-            detail="模型未配置：到「系统配置 → ④ AI 引擎」填 Key 并启用后再问")
+            detail="模型未配置：系统管理员在「系统配置 → ④ AI 引擎」填 Key 并启用后再问")
     history, refs = _history_context(detail, body.question, user)
     try:
         import llm_provider as lp
@@ -2794,7 +3058,7 @@ def agent_briefing(anomaly_id: str, store: str, day: str | None = None,
         "attribution": {"归因": att.get("归因"), "白话": att.get("白话"), "置信度": conf,
                         "证据": (att.get("证据") or [])[:3]},
         "trail": (detail.get("trail") or [])[-5:],
-        "llm_available": _llm_cfg() is not None,
+        "llm_available": _llm_cfg(store) is not None,
     })
 
 
@@ -3160,8 +3424,15 @@ def _archive_outcome(db: Session, *, anomaly_id: str, store_id: str, biz_date: s
 
     row = db.get(PostMortem, anomaly_id)
     if row is None:
-        row = PostMortem(anomaly_id=anomaly_id, created_at=now)
+        row = PostMortem(anomaly_id=anomaly_id, created_at=now,
+                         review_status="已归档")
         db.add(row)
+    # 复盘提交即闭环（不做总部逐条前置审批）；若是被总部退回后重做，
+    # 清掉上一轮的「已驳回」标记，退回原因仍完整留在处置轨迹里。
+    row.review_status = "已归档"
+    row.reviewed_by = None
+    row.reviewed_at = None
+    row.review_note = None
     row.store_id = store_id
     row.biz_date = biz_date
     row.phenomenon = phenomenon
@@ -3251,6 +3522,8 @@ class CompleteIn(BaseModel):
 def complete_anomaly(anomaly_id: str, body: CompleteIn,
                      db: Session = Depends(get_db),
                      user: dict = Depends(current_user)) -> dict:
+    # 关单由处理人发起，总部通过复核决定能不能真结束
+    _require_role(user, {"store_manager"}, "确认完成异常")
     """自我确认 + 强制经验归档。
 
     产品边界：没有外部工单系统，不做"员工上报→店长验收"双角色流转。
@@ -3287,9 +3560,9 @@ def rag_search(q: str = "", k: int = 3, user: dict = Depends(current_user)) -> d
 @app.post("/api/rag/reindex")
 def rag_reindex(db: Session = Depends(get_db),
                 user: dict = Depends(current_user)) -> dict:
-    """手动重建/补齐经验库索引（只有总部能调，会改写向量库）。"""
-    if user["role"] != "hq":
-        raise HTTPException(status_code=403, detail="只有总部可以重建经验库索引")
+    """手动重建/补齐经验库索引（技术维护动作，会改写向量库）。"""
+    if user["role"] not in AI_CONFIG_ROLES:
+        raise HTTPException(status_code=403, detail="当前角色无权重建经验库索引")
     out = _reindex_missing(db, force=True)
     try:
         import rag_store
@@ -3339,4 +3612,250 @@ def get_post_mortem(anomaly_id: str, db: Session = Depends(get_db),
         "filled_role": row.filled_role,
         "updated_at": row.updated_at or row.created_at,
         "vectorized": bool(row.vector_id),
+        "review_status": row.review_status or "已归档",
+        "review_note": row.review_note or "",
+        "reviewed_by": row.reviewed_by or "",
+        "reviewed_at": row.reviewed_at or "",
     }}
+
+
+# ---------------------------------------------------------------- 总部抽查（退回重做）
+# 成熟做法（Sentry reopen / PagerDuty postmortem）：
+# 店长提交三栏复盘即视为本次异常闭环，不做“每条复盘都要总部分配审批”；
+# 总部通过工作台跨店指标 + 主动抽查看复盘，发现敷衍或证据不足时
+# 再把这条异常「退回重做」——回到原处理人的已指派状态，原因写进轨迹。
+REVIEW_ROLES = {"hq", "auditor"}   # 只读查看复盘仍可由审计看，写动作仅 hq
+
+
+def _require_hq(user: dict, *, write: bool = False) -> None:
+    role = str(user.get("role") or "")
+    allowed = {"hq"} if write else REVIEW_ROLES
+    if role not in allowed:
+        raise HTTPException(
+            status_code=403,
+            detail=f"{ROLE_LABEL.get(role, role)}无权做总部抽查")
+
+
+class HqReopenIn(BaseModel):
+    reason: str = ""
+
+
+@app.post("/api/hq/reopen/{anomaly_id}")
+def hq_reopen(anomaly_id: str, body: HqReopenIn,
+              db: Session = Depends(get_db),
+              user: dict = Depends(current_user)) -> dict:
+    """总部抽查后把一条已完成异常退回原处理人重做（reopen）。
+
+    - 只有已完成（且已填复盘）的异常能被退回；
+    - 必须写理由（至少 4 字）：谁退的、哪里不认可，要留在处置轨迹；
+    - 退回后状态回到「已指派」，原主责与协同不变；
+    - 复盘 review_status 记为「已驳回」并附退回意见（重做提交后自动清掉）。
+    """
+    _require_hq(user, write=True)
+    row = db.get(PostMortem, anomaly_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"异常 {anomaly_id} 还没有复盘，无法退回重做")
+    _require_store(row.store_id, user)
+    reason = str(body.reason or "").strip()
+    if len(reason) < 4:
+        raise HTTPException(status_code=422, detail="退回重做必须写明理由（至少 4 个字）")
+    prev = db.scalars(
+        select(Disposition).where(Disposition.anomaly_id == anomaly_id)
+        .order_by(Disposition.id.desc()).limit(1)).first()
+    before = (prev.status_after if prev else None) or "待处理"
+    if before != "已完成":
+        raise HTTPException(
+            status_code=409,
+            detail=f"当前状态是「{before}」，只有「已完成」的异常才能退回重做")
+
+    team = _split_team(prev.owner_team if prev else None) or (
+        [prev.owner] if prev and prev.owner else [])
+    owner = str(prev.owner or "") if prev else str(row.filled_by or "")
+    role_prev = str(prev.owner_role or "") if prev else ""
+
+    out = _write_disposition(
+        db, anomaly_id, row.store_id, row.biz_date, "退回重做",
+        owner, role_prev,
+        f"总部退回重做（{user.get('email')}）：{reason}",
+        expected="已完成", team=team,
+        operator=str(user.get("name") or user.get("email") or ""))
+
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    row.review_status = "已驳回"
+    row.reviewed_by = str(user.get("email") or "")
+    row.reviewed_at = now
+    row.review_note = reason[:300]
+    db.commit()
+    return {"ok": True, "anomaly_id": anomaly_id, "status": row.review_status,
+            "status_before": "已完成", "status_after": out.get("status_after"),
+            "msg": f"{anomaly_id} 已退回重做，回到原处理人"}
+
+
+# ---------------------------------------------------------------- 账号管理
+# 只有系统管理员能管账号：这是"配置系统"的职责，不该混进总经理的业务权限。
+# 不物理删账号，只停用（active=0）—— 保留历史留痕里的操作人可追溯。
+class UserIn(BaseModel):
+    email: str
+    name: str = ""
+    role: str
+    store_id: str | None = None
+    password: str = ""
+
+
+class UserPatch(BaseModel):
+    name: str | None = None
+    role: str | None = None
+    store_id: str | None = None
+    active: int | None = None
+
+
+class ResetPwdIn(BaseModel):
+    new_password: str
+
+
+def _user_public(row: dict) -> dict:
+    return {
+        "email": row.get("email"), "name": row.get("name") or "",
+        "role": row.get("role") or "",
+        "role_label": ROLE_LABEL.get(str(row.get("role") or ""), str(row.get("role") or "")),
+        "store_id": row.get("store_id"), "active": int(row.get("active") or 0),
+    }
+
+
+def _validate_user_payload(email: str, role: str, store_id: str | None,
+                           *, need_store: bool = True) -> tuple[str, str | None]:
+    em = str(email or "").strip().lower()
+    if not em or "@" not in em or len(em) > 64:
+        raise HTTPException(status_code=422, detail="邮箱格式不对（例如 s04@local）")
+    r = str(role or "").strip()
+    if r not in ROLE_LABEL:
+        raise HTTPException(status_code=422,
+                            detail=f"角色只能是 {sorted(ROLE_LABEL)} 之一")
+    sid = str(store_id or "").strip().upper() or None
+    if r == "store_manager":
+        if not sid:
+            raise HTTPException(status_code=422, detail="店长必须绑定一家门店")
+        if sid not in _store_ids():
+            raise HTTPException(status_code=422, detail=f"门店 {sid} 不存在")
+    elif r in ("sysadmin", "auditor", "hq", "general_manager"):
+        # 这些角色默认跨店，store_id 忽略
+        sid = None
+    elif need_store and sid and sid not in _store_ids():
+        raise HTTPException(status_code=422, detail=f"门店 {sid} 不存在")
+    return em, sid
+
+
+@app.get("/api/users")
+def list_users(user: dict = Depends(current_user)) -> dict:
+    _require_role(user, SYSADMIN_ROLES, "查看账号列表")
+    with engine.connect() as conn:
+        rows = [dict(r._mapping) for r in conn.execute(text(
+            "SELECT email, name, role, store_id, active FROM dim_employee "
+            "ORDER BY role, email"))]
+    return {"items": [_user_public(r) for r in rows],
+            "roles": [{"code": k, "label": v} for k, v in ROLE_LABEL.items()]}
+
+
+@app.post("/api/users")
+def create_user(body: UserIn, user: dict = Depends(current_user)) -> dict:
+    _require_role(user, SYSADMIN_ROLES, "新增账号")
+    em, sid = _validate_user_payload(body.email, body.role, body.store_id)
+    pwd = str(body.password or "").strip()
+    if len(pwd) < 8:
+        raise HTTPException(status_code=422, detail="初始密码至少 8 位")
+    with engine.connect() as conn:
+        exists = conn.execute(text(
+            "SELECT 1 FROM dim_employee WHERE email=:e"), {"e": em}).first()
+        if exists:
+            raise HTTPException(status_code=409, detail=f"账号 {em} 已存在")
+        conn.execute(text(
+            "INSERT INTO dim_employee(email, name, role, store_id, active, password_hash) "
+            "VALUES(:e, :n, :r, :s, 1, :h)"),
+            {"e": em, "n": str(body.name or em).strip()[:32], "r": body.role,
+             "s": sid, "h": auth_mod.hash_password(pwd)})
+        conn.commit()
+    return {"ok": True, "email": em}
+
+
+@app.patch("/api/users/{email}")
+def update_user(email: str, body: UserPatch, user: dict = Depends(current_user)) -> dict:
+    _require_role(user, SYSADMIN_ROLES, "修改账号")
+    em = str(email or "").strip().lower()
+    with engine.connect() as conn:
+        row = conn.execute(text(
+            "SELECT email, name, role, store_id, active FROM dim_employee "
+            "WHERE email=:e"), {"e": em}).first()
+        if not row:
+            raise HTTPException(status_code=404, detail=f"账号 {em} 不存在")
+        cur = dict(row._mapping)
+        new_role = body.role if body.role is not None else cur.get("role")
+        new_store = body.store_id if body.store_id is not None else cur.get("store_id")
+        new_active = cur.get("active") if body.active is None else int(body.active)
+        _, sid = _validate_user_payload(em, new_role, new_store,
+                                        need_store=False)
+        # 防锁死：不能停用自己，也不能把最后一个启用中的系统管理员停掉
+        if em == str(user.get("email")).lower() and not int(new_active):
+            raise HTTPException(status_code=422, detail="不能停用当前登录的账号")
+        if str(cur.get("role")) == "sysadmin" and (new_role != "sysadmin" or not int(new_active)):
+            others = conn.execute(text(
+                "SELECT COUNT(*) FROM dim_employee WHERE role='sysadmin' "
+                "AND active=1 AND email<>:e"), {"e": em}).scalar() or 0
+            if int(others) < 1:
+                raise HTTPException(status_code=422,
+                                    detail="至少保留一个启用中的系统管理员账号")
+        conn.execute(text(
+            "UPDATE dim_employee SET name=:n, role=:r, store_id=:s, active=:a "
+            "WHERE email=:e"),
+            {"n": (body.name if body.name is not None else cur.get("name")) or "",
+             "r": new_role, "s": sid, "a": int(new_active), "e": em})
+        conn.commit()
+    return {"ok": True, "email": em}
+
+
+@app.post("/api/users/{email}/reset_password")
+def reset_user_password(email: str, body: ResetPwdIn,
+                        user: dict = Depends(current_user)) -> dict:
+    _require_role(user, SYSADMIN_ROLES, "重置密码")
+    em = str(email or "").strip().lower()
+    new = str(body.new_password or "").strip()
+    if len(new) < 8:
+        raise HTTPException(status_code=422, detail="新密码至少 8 位")
+    with engine.connect() as conn:
+        row = conn.execute(text("SELECT email FROM dim_employee WHERE email=:e"),
+                           {"e": em}).first()
+        if not row:
+            raise HTTPException(status_code=404, detail=f"账号 {em} 不存在")
+        conn.execute(text("UPDATE dim_employee SET password_hash=:h WHERE email=:e"),
+                     {"h": auth_mod.hash_password(new), "e": em})
+        conn.commit()
+    return {"ok": True, "email": em}
+
+
+@app.get("/api/anomaly_log")
+def list_anomaly_log(store: str, day: str,
+                     user: dict = Depends(current_user)) -> dict:
+    """按经营日取当天全部异常（t_anomaly_log）。
+
+    为什么不只用 /api/anomalies：快照按当前规则重算，可能与当日检测日志
+    不一致（例如 11-25 日志有 2 条、重算只有 1 条）。留痕页要回答
+    「那天到底有哪些异常」，必须以当时的检测日志为准，快照只做补充。
+    """
+    _require_store(store, user)
+    try:
+        datetime.strptime(day, "%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(status_code=422, detail="day 必须是 YYYY-MM-DD")
+    with engine.connect() as conn:
+        rows = [dict(r._mapping) for r in conn.execute(text(
+            "SELECT anomaly_id, rule_code, metric_key, severity, title, status, detected_at "
+            "FROM t_anomaly_log WHERE store_id=:s AND biz_date=:d "
+            "ORDER BY anomaly_id"), {"s": store, "d": day})]
+    items = [{
+        "id": r.get("anomaly_id"), "type": r.get("title") or "",
+        "rule_code": r.get("rule_code") or "",
+        "metric_key": r.get("metric_key") or "",
+        "severity": r.get("severity") or "低",
+        "status": r.get("status") or "待处理",
+        "detected_at": r.get("detected_at") or "",
+    } for r in rows]
+    return {"store": store, "day": day, "count": len(items), "items": items}

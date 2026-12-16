@@ -126,6 +126,9 @@ class Disposition(Base):
     # owner_team 存 JSON 数组（如 ["S01-T05","S01-T02"]），第一位=owner，其余为协同。
     # 空/单元素表示没有协同人；老数据该列为 NULL，按单人处理。
     owner_team: Mapped[str | None] = mapped_column("owner_team", String(255))
+    # 指派时给每个人写定的动作（JSON: {"S01-T05": "今天把未到店名单逐单回拨…"}）。
+    # 飞书指派卡片按它逐人展示；为空时退回按岗位自动匹配建议动作。
+    person_actions: Mapped[str | None] = mapped_column("person_actions", String(1024))
     owner_role: Mapped[str | None] = mapped_column("owner_role", String(24))
     reason: Mapped[str | None] = mapped_column("reason", String(255))
     status_before: Mapped[str | None] = mapped_column("status_before", String(16))
@@ -301,6 +304,21 @@ class LlmConfigRow(Base):
     updated_at: Mapped[str | None] = mapped_column(String(19))
 
 
+class LlmStoreKey(Base):
+    """按门店覆盖 API Key（t_llm_store_key）。
+
+    默认全部门店共用 t_llm_config / 环境变量里的默认 Key；
+    某门店单独配了 Key 就优先用它，provider / base_url / model 仍沿用全局。
+    """
+
+    __tablename__ = "t_llm_store_key"
+
+    store_id: Mapped[str] = mapped_column(String(16), primary_key=True)
+    api_key: Mapped[str] = mapped_column(String(256))
+    updated_by: Mapped[str | None] = mapped_column(String(64))
+    updated_at: Mapped[str | None] = mapped_column(String(19))
+
+
 class JobFlag(Base):
     """定时推送开关（t_job_flag）：门店 × 任务，各管各的。
 
@@ -393,6 +411,13 @@ class PostMortem(Base):
     updated_at: Mapped[str | None] = mapped_column(String(19))
     # 模块三用：写入向量库后的 id，便于回溯/更新/删除
     vector_id: Mapped[str | None] = mapped_column(String(64))
+    # 总部复核：店长写完复盘不等于这件事真的结束了。
+    # 总部看证据决定「通过关单」还是「驳回重做」——这是闭环的最后一环，
+    # 和已取消的「员工上报→店长验收」双角色流转不是一回事。
+    review_status: Mapped[str] = mapped_column(String(12), default="已归档", index=True)
+    reviewed_by: Mapped[str | None] = mapped_column(String(64))
+    reviewed_at: Mapped[str | None] = mapped_column(String(19))
+    review_note: Mapped[str | None] = mapped_column(String(300))
 
 
 class FeishuEvent(Base):

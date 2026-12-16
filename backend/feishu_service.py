@@ -199,8 +199,8 @@ def alert_card(*, anomaly_id: str, store_id: str, day: str, type_: str,
         headline += f"，比平时{_gap}"
     elif _pct:
         headline += f"（偏离平时 {_pct}）"
-    if advice:
-        headline += f"，建议{advice}"
+    # 建议动作独立成行：原来拼在标题末尾，群里一眼扫过去只看到一长串结论，
+    # "下一步做什么"被埋在句尾，等于没给动作。
     headline += "。"
 
     lines = [
@@ -215,6 +215,8 @@ def alert_card(*, anomaly_id: str, store_id: str, day: str, type_: str,
         # 模型偶尔会把报警主语写错（投诉激增写成"投诉处理变慢"），
         # 进群前按本次告警类型纠正，和页面结论条保持同一句话。
         lines.append(f"**最可能的原因**：{fix_subject(plain, type_)}")
+    if advice:
+        lines.append(f"**建议动作**：{_clip(advice, 80)}")
     # 原文里的 σ 是给复核报警线的人看的，群里没人看得懂；洗完还可能只剩空串
     _reason = plain_reason(reason)
     if _reason:
@@ -422,21 +424,41 @@ def webhook_payload(card: dict) -> dict:
 # ---------------------------------------------------------------- 处置同步卡片
 def assignment_card(*, anomaly_id: str, store_id: str, day: str, type_: str,
                     owner_name: str, team_names: list[str], operator: str,
-                    reason: str = "", web_path: str = "/") -> dict:
+                    reason: str = "", web_path: str = "/",
+                    person_actions: list[dict] | None = None) -> dict:
     """指派成功后发到群的卡片。
 
     为什么单独做一张，而不是复用告警卡片：
       告警卡片说「这条异常需要人处理」，指派卡片说「现在谁在处理」。
       混在一起会让群里同时存在两张状态矛盾的卡，店长不知道该看哪张。
+
+    person_actions：给每位被指派的人附上他该做的动作（按岗位匹配建议动作），
+    这样群里看到卡片的人不用回系统查自己该干什么。没传时退回只列姓名。
     """
-    team = "　".join(team_names or ([owner_name] if owner_name else []))
     lines = [
         f"**已指派**：{type_}　`{anomaly_id}`",
         f"**门店**：{store_id}　**经营日**：{day}",
-        f"**主责**：{owner_name or '未登记'}",
     ]
-    if len(team_names) > 1:
-        lines.append(f"**协同**：{'、'.join(team_names[1:])}")
+    if person_actions:
+        leads = [p for p in person_actions if p.get("lead")]
+        mates = [p for p in person_actions if not p.get("lead")]
+        for p in leads:
+            post = f"（{p['post']}）" if p.get("post") else ""
+            lines.append(f"**主责**：{p.get('name') or '未登记'}{post}")
+            if p.get("action"):
+                lines.append(f"**{p.get('name') or '主责'}要做**：{_clip(p['action'], 110)}")
+        if mates:
+            lines.append("**协同**：" + "、".join(
+                f"{p.get('name') or '未登记'}" + (f"（{p['post']}）" if p.get("post") else "")
+                for p in mates))
+            for p in mates:
+                if p.get("action"):
+                    lines.append(f"**{p.get('name') or '协同'}要做**：{_clip(p['action'], 110)}")
+    else:
+        team = "　".join(team_names or ([owner_name] if owner_name else []))
+        lines.append(f"**主责**：{owner_name or '未登记'}")
+        if len(team_names) > 1:
+            lines.append(f"**协同**：{'、'.join(team_names[1:])}")
     if reason:
         lines.append(f"**指派依据**：{reason[:120]}")
     lines.append(f"**操作人**：{operator or '未知'}")
