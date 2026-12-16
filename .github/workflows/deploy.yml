@@ -82,7 +82,7 @@ jobs:
             # 三个业务迁移脚本都幂等，每次部署都跑一遍：
             # 以前只跑 migrate_business.py，结果"代码上了、表没上"——
             # 登录表、R-06 规则行、channel_ref 列全靠人工记得去执行，漏一次就静默失效。
-            for m in migrate_auth.py migrate_rules_v4.py migrate_feishu_groups.py; do
+            for m in migrate_auth.py migrate_rules_v4.py migrate_feishu_groups.py migrate_hq_review.py migrate_sysadmin.py migrate_person_actions.py migrate_llm_store_keys.py; do
               if [ -f "$m" ]; then
                 echo "== 迁移 $m =="
                 .venv/bin/python "$m" || echo "!! $m 失败，但不阻断重启（见上方输出）"

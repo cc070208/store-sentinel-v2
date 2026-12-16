@@ -177,8 +177,11 @@ def get_health() -> dict:
 
 # ---------------- 写接口（不缓存，成功后清读缓存） ----------------
 def assign_anomaly(anomaly_id: str, store: str, day: str, assignees: list[str],
-                   role: str = "", reason: str = "", expected: str = "") -> dict:
+                   role: str = "", reason: str = "", expected: str = "",
+                   actions: dict[str, str] | None = None) -> dict:
     """assignees 是处理组：**第一位=主责**，其余为协同。
+    actions 是给每个人写定的动作（工号 -> 动作），可用推荐也可自己写；
+    不传或为空则由后端按岗位推荐动作。
 
     expected = 页面渲染时看到的状态。
     带上它就是乐观锁：两个人同时操作时，后提交的一方会拿到 409，
@@ -188,7 +191,9 @@ def assign_anomaly(anomaly_id: str, store: str, day: str, assignees: list[str],
                 params=_q(store=store, day=day),
                 payload={"assignees": [str(x) for x in assignees if str(x).strip()],
                          "role": role, "reason": reason,
-                         "expected_status": expected or None})
+                         "expected_status": expected or None,
+                         "actions": {str(k): str(v) for k, v in (actions or {}).items()
+                                     if str(v).strip()}})
     clear_cache()
     return out
 
@@ -350,8 +355,23 @@ def save_llm_config(provider: str, base_url: str, model: str, api_key: str,
     return out
 
 
-def test_llm() -> dict:
-    return _call("POST", "/api/llm/test")
+def test_llm(store: str | None = None) -> dict:
+    return _call("POST", "/api/llm/test", params=_q(store=store) if store else None)
+
+
+def set_llm_store_key(store_id: str, api_key: str) -> dict:
+    """系统管理员为指定门店配置独立 API Key。"""
+    out = _call("PUT", "/api/llm/store_key",
+                payload={"store_id": store_id, "api_key": api_key})
+    st.cache_data.clear()
+    return out
+
+
+def clear_llm_store_key(store_id: str) -> dict:
+    """清除门店独立 Key，回退全店默认 Key。"""
+    out = _call("DELETE", f"/api/llm/store_key/{store_id}")
+    st.cache_data.clear()
+    return out
 
 
 def ask_anomaly(anomaly_id: str, question: str, store: str, day: str,
@@ -476,3 +496,48 @@ def set_job_flag(key: str, enabled: bool, store_id: str) -> dict:
     """
     return _call("POST", "/api/jobs/flag",
                  payload={"key": key, "enabled": enabled, "store_id": store_id})
+
+
+def hq_reopen(anomaly_id: str, reason: str) -> dict:
+    """总部抽查后把已完成异常退回原处理人重做（reopen）。"""
+    out = _call("POST", f"/api/hq/reopen/{anomaly_id}",
+                payload={"reason": reason})
+    clear_cache()
+    return out
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def get_anomaly_log(store: str, day: str) -> dict:
+    """当天全部异常（以检测日志 t_anomaly_log 为准）。"""
+    return _call("GET", "/api/anomaly_log", params=_q(store=store, day=day))
+
+
+# ---------------- 账号管理（系统管理员） ----------------
+
+@st.cache_data(ttl=60, show_spinner=False)
+def list_users() -> dict:
+    """全部登录账号（不含密码哈希）。"""
+    return _call("GET", "/api/users")
+
+
+def create_user(email: str, name: str, role: str,
+                store_id: str | None, password: str) -> dict:
+    out = _call("POST", "/api/users", payload={
+        "email": email, "name": name, "role": role,
+        "store_id": store_id, "password": password})
+    clear_cache()
+    return out
+
+
+def update_user(email: str, **fields) -> dict:
+    """只改传了的字段：name / role / store_id / active。"""
+    out = _call("PATCH", f"/api/users/{email}", payload=fields)
+    clear_cache()
+    return out
+
+
+def reset_user_password(email: str, new_password: str) -> dict:
+    out = _call("POST", f"/api/users/{email}/reset_password",
+                payload={"new_password": new_password})
+    clear_cache()
+    return out

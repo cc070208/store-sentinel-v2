@@ -564,6 +564,14 @@ CSS = r"""
   .dt-kvbox b.big{ font-size:25px; letter-spacing:-.5px; }
   .dt-kvbox b.neg{ color:#C0392B; }
   .dt-kvbox b.pos{ color:#1F7A3D; }
+  /* 现象区横排三数：图收起后不再留出右边半张空卡 */
+  .dt-kvrow{ display:flex; flex-wrap:wrap; gap:34px; padding:2px 0 4px; }
+  .dt-kvrow > div{ display:flex; flex-direction:column; line-height:1.35; }
+  .dt-kvrow span{ font-size:11px; color:#98A2B3; }
+  .dt-kvrow b{ font-size:16px; font-weight:600; color:var(--v3-ink); }
+  .dt-kvrow b.big{ font-size:26px; letter-spacing:-.5px; }
+  .dt-kvrow b.neg{ color:#C0392B; }
+  .dt-kvrow b.pos{ color:#1F7A3D; }
   .dt-tbl{ width:100%; border-collapse:collapse; font-size:12.5px;
            table-layout:fixed; }
   .dt-tbl th{ text-align:left; font-weight:500; font-size:11px; color:#98A2B3;
@@ -776,8 +784,299 @@ CSS = r"""
   /* 侧栏分隔线：全局把 hr 压到 0.38rem 是为了 Tab 内紧凑，
      但导航上下需要呼吸，否则第一项会顶着一条线 */
   [data-testid="stSidebar"] [data-testid="stDivider"]{ margin: 10px 0 !important; }
-"""
 
+  /* ---------- 每周复盘：周会一页纸 ---------- */
+  .wk-hero{ background:#F7F9FC; border:1px solid #E3E8EF; border-left:4px solid #1F5FA8;
+            border-radius:10px; padding:14px 18px 12px; }
+  .wk-lead{ font-size:14.5px; line-height:1.9; color:#1B2430; }
+  .wk-lead b{ font-weight:700; }
+  .wk-chips{ display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; }
+  .wk-chip{ font-size:11.5px; padding:2px 10px; border-radius:999px;
+            background:#EEF4FD; color:#1F5FA8; }
+  .wk-chip.bad{ background:#FDECEA; color:#B42318; }
+  .wk-chip.good{ background:#E9F5EE; color:#1F7A3D; }
+  .wk-chip.mute{ background:#EEF0F3; color:#5B6472; }
+  .wk-panel{ border:1px solid #E3E8EF; border-radius:10px; padding:14px 16px 12px; }
+  .wk-grid{ display:grid; grid-template-columns: 1.05fr 1fr; gap:26px; }
+  .wk-h{ display:flex; justify-content:space-between; align-items:baseline;
+         font-size:12.5px; font-weight:600; color:#1B2430; margin-bottom:10px; }
+  .wk-h span{ font-weight:400; font-size:11.5px; color:#98A2B3; }
+  .wk-days{ display:flex; align-items:flex-end; gap:8px; height:112px; }
+  .wk-dcol{ flex:1; display:flex; flex-direction:column; justify-content:flex-end;
+            align-items:center; gap:4px; min-width:0; }
+  .wk-dval{ font-size:11px; color:#5B6472; font-variant-numeric:tabular-nums; }
+  .wk-dbar{ width:100%; max-width:30px; border-radius:4px 4px 0 0;
+            background:#E5EAF3; min-height:2px; }
+  .wk-dbar.has{ background:#4B7BE5; }
+  .wk-dbar.hot{ background:#C0392B; }
+  .wk-dlab{ font-size:10.5px; color:#98A2B3; }
+  .wk-type{ display:flex; align-items:center; gap:8px; margin-bottom:9px;
+            font-size:12.5px; color:#374151; }
+  .wk-tname{ width:74px; flex:none; text-align:right; white-space:nowrap;
+             overflow:hidden; text-overflow:ellipsis; }
+  .wk-ttrack{ flex:1; height:8px; border-radius:4px; background:#F2F4F7; overflow:hidden; }
+  .wk-tfill{ display:block; height:100%; border-radius:4px; background:#4B7BE5; }
+  .wk-tfill.hot{ background:#C0392B; }
+  .wk-tnum{ width:16px; flex:none; color:#5B6472; font-variant-numeric:tabular-nums; }
+  .wk-ttag{ flex:none; font-size:10px; padding:0 5px; border-radius:4px;
+            background:#FDECEA; color:#B42318; }
+  .wk-rowline{ display:flex; align-items:center; gap:8px; }
+  .wk-sev{ width:8px; height:8px; border-radius:50%; flex:none; }
+  .wk-sev.h{ background:#C0392B; }
+  .wk-sev.m{ background:#D99A1F; }
+  .wk-sev.l{ background:#7E9CC9; }
+  .wk-rtype{ font-size:13px; font-weight:600; color:#1B2430; }
+  .wk-rmeta{ font-size:11.5px; color:#98A2B3; margin-left:7px; }
+  .wk-rstat{ margin-left:auto; font-size:11.5px; color:#5B6472; padding-left:10px; }
+  .wk-empty{ font-size:12px; color:#98A2B3; padding:6px 0; }
+
+  /* ---------- 详情结论卡：归因一句话 + 关键数字同卡（Sentry issue header 做法） ---------- */
+  .dt-figs{ display:flex; flex-wrap:wrap; gap:8px 24px; margin-top:10px;
+            padding-top:9px; border-top:1px dashed #EAECF0; align-items:baseline; }
+  .dt-figs > span{ display:inline-flex; align-items:baseline; gap:6px; }
+  .dt-figs em{ font-style:normal; font-size:11px; color:#98A2B3; }
+  .dt-figs b{ font-size:15px; font-weight:600; color:var(--v3-ink);
+              font-variant-numeric:tabular-nums; }
+  .dt-figs b.big{ font-size:21px; letter-spacing:-.3px; }
+  .dt-figs b.neg{ color:#C0392B; }
+  .dt-figs-note{ margin-top:6px; font-size:11.5px; color:var(--muted-foreground);
+                 line-height:1.6; }
+
+  /* ---------- 详情页 Apple 风格：去边框、留白、单一蓝色（参考 apple.com 设计 token） ---------- */
+  .dt-stat{ background:transparent !important; border:none !important;
+            border-bottom:1px solid #d2d2d7 !important; border-radius:0 !important;
+            border-left:none !important; padding:2px 0 14px !important; }
+  .dt-stat.warn, .dt-stat.over, .dt-stat.doing, .dt-stat.done{
+            background:transparent !important; border:none !important;
+            border-bottom:1px solid #d2d2d7 !important; border-left:none !important; }
+  .dt-stat-wait{ font-size:20px; font-weight:600; letter-spacing:-.02em; }
+  .dt-stat-chip.over{ background:#fff2f0; border:none; color:#d70015; border-radius:999px; }
+  .dt-stat-chip.ok{ background:#eef7ee; border:none; color:#248a3d; border-radius:999px; }
+  .dt-stat-chip.idle{ background:#f5f5f7; border:none; color:#6e6e73; border-radius:999px; }
+  .dt-stat-chip.mute{ background:#f5f5f7; border:none; color:#6e6e73; border-radius:999px; }
+  .dt-verdict{ background:transparent !important; border:none !important;
+               border-left:none !important; border-radius:0 !important; padding:0 !important; }
+  .dt-v-plain{ font-size:25px; line-height:1.34; font-weight:600;
+               letter-spacing:-.02em; color:#1d1d1f; }
+  .dt-v-label{ display:block; font-size:12px; color:#6e6e73; margin:0 0 9px 0;
+               letter-spacing:.02em; font-weight:400; }
+  .dt-figs{ display:flex; flex-wrap:wrap; gap:16px 44px; margin-top:22px;
+            padding-top:18px; border-top:1px solid #d2d2d7; align-items:flex-start; }
+  .dt-figs > span{ display:flex; flex-direction:column; gap:4px; }
+  .dt-figs em{ font-style:normal; font-size:12px; color:#6e6e73; }
+  .dt-figs b{ font-size:20px; font-weight:600; letter-spacing:-.02em;
+              color:#1d1d1f; font-variant-numeric:tabular-nums; }
+  .dt-figs b.big{ font-size:34px; line-height:1.05; letter-spacing:-.03em; }
+  .dt-figs b.neg{ color:#d70015; }
+  .dt-figs-note{ margin-top:12px; font-size:12px; color:#6e6e73; line-height:1.6; }
+  .dt-trend{ margin-top:12px; font-size:12px; color:#6e6e73; line-height:1.7; }
+  .dt-trend b{ color:#1d1d1f; font-weight:600; margin-right:6px; }
+  .dt-lab{ font-size:12px; color:#6e6e73; margin:28px 0 4px; line-height:1.5; }
+  .dt-lab em{ font-style:normal; color:#86868b; margin-left:8px; }
+  .dt-adv{ margin-top:2px; }
+  .dt-adv-i{ display:flex; gap:14px; padding:12px 0; align-items:flex-start; }
+  .dt-adv-i + .dt-adv-i{ border-top:1px solid #f0f0f0; }
+  .dt-adv-n{ flex:none; width:22px; font-size:12px; color:#86868b; padding-top:3px;
+             font-variant-numeric:tabular-nums; }
+  .dt-adv-t{ flex:1; font-size:14px; line-height:1.65; color:#1d1d1f; }
+  .dt-adv-i.first .dt-adv-t{ font-weight:600; }
+  .dt-adv-r{ flex:none; width:106px; text-align:right; font-size:12px; color:#6e6e73;
+             padding-top:3px; }
+  .dt-rail-h{ font-size:12px; color:#6e6e73; font-weight:500; margin-bottom:4px; }
+  .dt-duties{ margin:2px 0 12px; }
+  .dt-duty{ font-size:12px; color:#6e6e73; line-height:1.6; margin-bottom:8px; }
+  .dt-duty b{ display:block; color:#1d1d1f; font-weight:600; font-size:12px; }
+  .dt-sec-apple{ font-size:12px; color:#6e6e73; margin:0 0 2px; }
+  /* 处置栏按钮：全圆角胶囊，只有主操作是蓝色（Apple pill） */
+  [class*="st-key-dt_prim_"] button{ border-radius:999px !important;
+      background:#0066cc !important; border:1px solid #0066cc !important;
+      color:#fff !important; min-height:40px; font-weight:500 !important; }
+  [class*="st-key-dt_sec_"] button{ border-radius:999px !important;
+      background:#e8e8ed !important; border:1px solid #e8e8ed !important;
+      color:#1d1d1f !important; min-height:40px; font-weight:500 !important; }
+  [class*="st-key-dt_link_"] button{ background:transparent !important;
+      border:none !important; color:#0066cc !important; padding-left:0 !important;
+      justify-content:flex-start !important; font-weight:400 !important; }
+
+  /* ==================================================================
+     全站 Apple 风格统一
+     --------------------------------------------------------------
+     参考 apple.com 设计 token：白/浅灰双画布、#1d1d1f 墨色、#6e6e73 次级灰、
+     唯一交互蓝 #0066cc、hairline #d2d2d7/#e8e8ed；卡片无边框靠留白分组，
+     按钮全圆角胶囊，Tabs 用细下划线、展开条只留细分隔线（去除装饰性边框）。
+     ================================================================== */
+  :root{
+    --v3-bg:#f5f5f7; --v3-card:#ffffff; --v3-ink:#1d1d1f; --v3-sub:#6e6e73;
+    --v3-line:#e8e8ed; --v3-red:#d70015; --v3-orange:#b25000; --v3-blue:#0066cc;
+    --v3-green:#248a3d; --v3-purple:#5e5ce6; --v3-gray:#86868b; --v3-radius:14px;
+  }
+  .stApp{ background:var(--v3-bg) !important; color:var(--v3-ink) !important; }
+  .block-container{ max-width:1120px !important; padding-top:1.5rem !important; }
+  h2{ font-weight:600 !important; letter-spacing:-.01em; }
+  h3,h4{ font-weight:600 !important; }
+
+  /* 卡片容器：去边框，白底圆角 */
+  [data-testid="stVerticalBlockBorderWrapper"]{
+    border:none !important; border-radius:16px !important;
+    background:#ffffff !important;
+  }
+  .metric-card{ border:none !important; border-radius:16px !important;
+                background:#fff !important; box-shadow:none !important; }
+  .metric-value{ font-weight:600 !important; letter-spacing:-.02em; color:#1d1d1f !important; }
+  .metric-label{ color:#6e6e73 !important; font-weight:500 !important; }
+  .metric-sub{ color:#86868b !important; }
+
+  /* 页头 */
+  .pg-head{ margin-bottom:4px !important; }
+  .pg-title{ font-size:24px !important; font-weight:600 !important;
+             letter-spacing:-.02em; color:#1d1d1f !important; }
+  .pg-desc{ color:#6e6e73 !important; font-size:13px !important; line-height:1.65 !important; }
+  .pg-chip{ background:#f5f5f7 !important; color:#6e6e73 !important; }
+  .pg-chip.ok{ background:#eaf5ec !important; color:#248a3d !important; }
+  .pg-chip.warn{ background:#fff4e5 !important; color:#b25000 !important; }
+  .pg-chip.bad{ background:#ffefed !important; color:#d70015 !important; }
+  .pg-chip.info{ background:#eaf3ff !important; color:#0066cc !important; }
+
+  /* KPI 卡：白底无边框，数字收紧 */
+  .pg-kpi{ background:#fff !important; border:none !important;
+           border-radius:16px !important; padding:16px 18px !important; }
+  .pg-kpi-v{ font-weight:600 !important; letter-spacing:-.02em !important; color:#1d1d1f !important; }
+  .pg-kpi-l{ color:#6e6e73 !important; }
+  .pg-kpi-s{ color:#86868b !important; }
+
+  /* 空状态 */
+  .pg-empty{ background:transparent !important; border:1px dashed #d2d2d7 !important;
+             border-radius:14px !important; }
+  .pg-empty-t{ color:#1d1d1f !important; font-weight:600 !important; }
+  .pg-empty-h{ color:#6e6e73 !important; }
+
+  /* 按钮统一胶囊：次按钮浅灰、主按钮唯一蓝 */
+  .stButton>button, .stDownloadButton>button, .stFormSubmitButton>button{
+    border-radius:999px !important; border:1px solid #e8e8ed !important;
+    background:#e8e8ed !important; color:#1d1d1f !important;
+    font-weight:500 !important; min-height:38px; padding:7px 16px !important;
+  }
+  .stButton>button:hover, .stDownloadButton>button:hover, .stFormSubmitButton>button:hover{
+    background:#dcdce1 !important; border-color:#dcdce1 !important; color:#1d1d1f !important;
+  }
+  .stButton>button[kind="primary"], .stDownloadButton>button[kind="primary"],
+  .stFormSubmitButton>button[kind="primary"],
+  .stButton>button[data-testid="stBaseButton-primary"],
+  .stFormSubmitButton>button[data-testid="stBaseButton-primaryFormSubmit"]{
+    background:#0066cc !important; border-color:#0066cc !important; color:#fff !important;
+  }
+  .stButton>button[kind="primary"]:hover, .stFormSubmitButton>button[kind="primary"]:hover{
+    background:#0071e3 !important; border-color:#0071e3 !important;
+  }
+  .stButton>button[kind="tertiary"], .stButton>button[data-testid="stBaseButton-tertiary"]{
+    background:transparent !important; border:none !important; color:#0066cc !important;
+  }
+  [data-testid="stSidebar"] .stButton > button{
+    border-radius:999px !important; background:#f5f5f7 !important;
+    border:none !important; color:#1d1d1f !important;
+  }
+  [data-testid="stSidebar"] .stButton > button:hover{ background:#e8e8ed !important; }
+  [data-testid="stSidebar"] [data-testid="stBaseButton-primary"]{
+    background:#0066cc !important; color:#fff !important;
+  }
+
+  /* 输入类：圆角 12、白底细边 */
+  .stTextInput input, .stTextArea textarea, .stNumberInput input, .stDateInput input{
+    border-radius:12px !important; background:#fff !important;
+  }
+  .stTextInput>div>div, .stTextArea>div>div, .stSelectbox>div>div,
+  .stMultiSelect>div>div, .stDateInput>div>div{
+    border-radius:12px !important; border-color:#d2d2d7 !important; background:#fff !important;
+  }
+
+  /* Tabs：Apple 细线标签（无底色、墨色激活、2px 下划线） */
+  [data-testid="stTabs"] [data-baseweb="tab-list"]{
+    gap:26px !important; background:transparent !important;
+    border-bottom:1px solid #d2d2d7 !important; padding:0 0 0 2px !important;
+  }
+  [data-testid="stTabs"] [data-baseweb="tab"]{
+    background:transparent !important; border:none !important;
+    padding:4px 0 10px !important; font-size:13.5px !important;
+    font-weight:500 !important; color:#6e6e73 !important;
+  }
+  [data-testid="stTabs"] [data-baseweb="tab"][aria-selected="true"]{
+    color:#1d1d1f !important; font-weight:600 !important;
+  }
+  [data-testid="stTabs"] [data-baseweb="tab-highlight"]{
+    background:#1d1d1f !important; height:2px !important;
+  }
+  [data-testid="stTabs"] [data-baseweb="tab-border"]{ display:none !important; }
+
+  /* 展开条：去掉盒子和粗边，只剩细分隔线 */
+  [data-testid="stExpander"] details{
+    border:none !important; border-top:1px solid #e8e8ed !important;
+    border-radius:0 !important; background:transparent !important;
+  }
+  [data-testid="stExpander"] summary{
+    font-size:12.5px !important; color:#6e6e73 !important; font-weight:500 !important;
+  }
+  [data-testid="stExpander"] summary:hover{ color:#1d1d1f !important; }
+
+  /* 表格与提示条 */
+  [data-testid="stDataFrame"]{ border:none !important; border-radius:12px !important; }
+  .v3-tip{ background:#f5f5f7 !important; border:none !important; color:#1d1d1f !important;
+           border-radius:12px !important; }
+  .v3-tip.warn{ background:#fff7ec !important; color:#7a4a00 !important; }
+  .v3-chip{ background:#eaf3ff; border:none; color:#0b3d7a; border-radius:12px; }
+  .v3-ai{ background:#f4f2ff; border:none; color:#3b2f8f; border-radius:12px; }
+
+  [data-testid="stSidebar"]{ background:#ffffff !important; border-right:1px solid #e8e8ed !important; }
+
+  /* 每周复盘：白卡 + 单一蓝强调 */
+  .wk-hero{ background:#ffffff !important; border:none !important; border-left:none !important;
+            border-radius:16px !important; padding:20px 22px 16px !important; }
+  .wk-lead{ font-size:16px !important; line-height:1.75 !important; color:#1d1d1f !important;
+            font-weight:500; letter-spacing:-.01em; }
+  .wk-lead b{ font-weight:600 !important; color:#1d1d1f !important; }
+  .wk-chip{ background:#f5f5f7 !important; color:#6e6e73 !important; }
+  .wk-chip.bad{ background:#ffefed !important; color:#d70015 !important; }
+  .wk-chip.good{ background:#eaf5ec !important; color:#248a3d !important; }
+  .wk-panel{ border:none !important; background:#ffffff !important;
+             border-radius:16px !important; padding:18px 20px 16px !important; }
+  .wk-h{ font-weight:600 !important; color:#1d1d1f !important; }
+  .wk-dbar{ background:#e8e8ed !important; }
+  .wk-dbar.has{ background:#0066cc !important; }
+  .wk-dbar.hot{ background:#d70015 !important; }
+  .wk-ttrack{ background:#f0f0f2 !important; }
+  .wk-tfill{ background:#0066cc !important; }
+  .wk-tfill.hot{ background:#d70015 !important; }
+  .wk-rtype{ font-weight:600 !important; color:#1d1d1f !important; }
+  .wk-sev.h{ background:#d70015 !important; }
+  .wk-sev.m{ background:#b25000 !important; }
+  .wk-sev.l{ background:#86868b !important; }
+
+
+  /* 详情处置栏胶囊（在全站按钮规则之后重申，确保不被覆盖） */
+  [class*="st-key-dt_prim_"] button{ background:#0066cc !important; border-color:#0066cc !important;
+      color:#fff !important; border-radius:999px !important; }
+  [class*="st-key-dt_sec_"] button{ background:#e8e8ed !important; border-color:#e8e8ed !important;
+      color:#1d1d1f !important; border-radius:999px !important; }
+
+
+  /* ---------- 全站收尾：导航/提示/分节标题再统一成 Apple 中性风 ---------- */
+  [data-testid="stSidebar"] [role="radiogroup"] label{
+      padding:7px 10px !important; border-radius:10px !important;
+  }
+  [data-testid="stSidebar"] [role="radiogroup"] label:hover{ background:#f5f5f7 !important; }
+  [data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked){
+      background:#e8e8ed !important;
+  }
+  [data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) p{
+      color:#1d1d1f !important; font-weight:600 !important;
+  }
+  [data-testid="stAlert"], [data-testid="stAlert"] > div{
+      border:none !important; border-radius:12px !important;
+  }
+  .dt-sec2{ color:#6e6e73 !important; font-weight:600 !important;
+            font-size:12px !important; letter-spacing:.02em; }
+  .dt-sec2 em{ color:#86868b !important; }
+
+"""
 
 def inject() -> None:
     st.markdown(f"<style>{CSS}</style>", unsafe_allow_html=True)
