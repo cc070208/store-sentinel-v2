@@ -3470,7 +3470,7 @@ def page_settings() -> None:
         meta = cfg_data.get("meta") or {}
         eff = cfg_data.get("effective") or {}
         if target != "DEFAULT":
-            st.caption(f"当前只影响 {target}；未覆盖的门店继承 DEFAULT。")
+            st.caption(f"当前显示 {target} 的生效标准；没单独设置的项目使用全局默认。")
 
         with st.expander("这些参数分别是什么意思？", expanded=False):
             for _k, _m in meta.items():
@@ -3506,22 +3506,27 @@ def page_settings() -> None:
                 st.session_state["flash"] = ("success", out.get("msg", "已保存"))
                 st.rerun()
 
+        # 生效值只给业务名称（不再露 arrival_floor 这类内部键名）
         st.markdown("**当前生效值**")
-        st.dataframe([{"参数": (meta.get(k) or {}).get("label", k), "键": k,
+        st.dataframe([{"参数": (meta.get(k) or {}).get("label", k),
                        "值": v, "单位": (meta.get(k) or {}).get("unit", "")}
                       for k, v in eff.items()], hide_index=True, **STRETCH)
 
-        st.markdown("**门店差异（只存与 DEFAULT 不同的）**")
-        ov = [o for o in cfg_data.get("overrides") or [] if o["store_id"] != "DEFAULT"]
-        if ov:
-            st.dataframe([{"门店": o["store_id"],
-                           "参数": (meta.get(o["param_key"]) or {}).get("label", o["param_key"]),
-                           "值": o["param_value"],
-                           "单位": (meta.get(o["param_key"]) or {}).get("unit", ""),
-                           "修改人": o.get("updated_by"), "时间": o.get("updated_at")}
-                          for o in ov], hide_index=True, **STRETCH)
-        else:
-            st.caption("所有门店都用全局默认值。")
+        # 门店差异是给总部调参看的内部对照（含修改人/时间），店长视角不需要、也看不懂；
+        # 只有有调参权的角色才显示，且去掉了 DEFAULT 这类系统叫法。
+        if can_set:
+            st.markdown("**各门店单独设置的值**")
+            st.caption("只列单独改过的项目；没有列出的门店或项目，都使用全局默认。")
+            ov = [o for o in cfg_data.get("overrides") or [] if o["store_id"] != "DEFAULT"]
+            if ov:
+                st.dataframe([{"门店": o["store_id"],
+                               "参数": (meta.get(o["param_key"]) or {}).get("label", o["param_key"]),
+                               "值": o["param_value"],
+                               "单位": (meta.get(o["param_key"]) or {}).get("unit", ""),
+                               "修改人": o.get("updated_by"), "时间": o.get("updated_at")}
+                              for o in ov], hide_index=True, **STRETCH)
+            else:
+                st.caption("目前没有门店单独设置，全部使用全局默认值。")
 
         if not can_set:
             st.divider()
