@@ -8,7 +8,9 @@
 """
 from __future__ import annotations
 
+import hashlib
 import os
+from functools import wraps
 from pathlib import Path
 
 import requests
@@ -20,6 +22,43 @@ load_dotenv(ROOT / ".env")
 
 API_BASE = (os.getenv("API_BASE") or "http://127.0.0.1:8000").rstrip("/")
 TIMEOUT = 20
+
+
+def _cache_identity() -> str:
+    """缓存隔离键：当前登录身份的摘要（不把原始 token 放进缓存键/内存）。
+
+    优先级与请求头一致：有 token 用 token，没有就退到 email，未登录算 anon。
+    用 sha256 截断而不是明文，避免日志/报错里意外带出令牌。
+    """
+    try:
+        token = st.session_state.get("token") or ""
+        email = st.session_state.get("email") or ""
+    except Exception:
+        token, email = "", ""
+    raw = f"token:{token}" if token else f"email:{email}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+def _user_cache(ttl: int):
+    """按登录身份隔离的 st.cache_data 包装。
+
+    为什么不能直接用 @st.cache_data：它是**整个 Streamlit 进程共享**的，
+    缓存键只看函数参数、不看是谁在请求。两个人同时在线时，后登录的人会把
+    前一个人的 whoami / bootstrap / 列表缓存覆盖掉，前一个人刷新后就变成
+    了别人的角色和视角（2026-12-18 线上故障：总部在另一台电脑登录，店长
+    端刷新变成总部账号）。把身份摘要作为第一个参数带进缓存键即可隔离。
+    """
+    def deco(fn):
+        @st.cache_data(ttl=ttl, show_spinner=False)
+        def _cached(uid: str, *args, **kwargs):
+            return fn(*args, **kwargs)
+
+        @wraps(fn)
+        def wrapper(*args, **kwargs):
+            return _cached(_cache_identity(), *args, **kwargs)
+
+        return wrapper
+    return deco
 
 HINT = ("数据加载失败，请检查后端服务。\n\n"
         f"· 预期地址：{API_BASE}\n"
@@ -117,56 +156,56 @@ def _q(**kw) -> dict:
 
 
 # ---------------- 读接口（带缓存） ----------------
-@st.cache_data(ttl=300, show_spinner=False)
+@_user_cache(ttl=300)
 def get_bootstrap(store: str | None = None) -> dict:
     return _call("GET", "/api/bootstrap", params=_q(store=store))
 
 
-@st.cache_data(ttl=60, show_spinner=False)
+@_user_cache(ttl=60)
 def get_dashboard_stats(store: str, day: str, lookback: int) -> dict:
     return _call("GET", "/api/dashboard/stats",
                  params=_q(store=store, day=day, lookback=lookback))
 
 
-@st.cache_data(ttl=60, show_spinner=False)
+@_user_cache(ttl=60)
 def get_anomalies(store: str, day: str, lookback: int) -> dict:
     return _call("GET", "/api/anomalies",
                  params=_q(store=store, day=day, lookback=lookback))
 
 
-@st.cache_data(ttl=60, show_spinner=False)
+@_user_cache(ttl=60)
 def get_anomaly_detail(anomaly_id: str, store: str, day: str, lookback: int) -> dict:
     return _call("GET", f"/api/anomalies/{anomaly_id}",
                  params=_q(store=store, day=day, lookback=lookback))
 
 
-@st.cache_data(ttl=120, show_spinner=False)
+@_user_cache(ttl=120)
 def get_review_stats(days: int = 7, store: str | None = None) -> dict:
     return _call("GET", "/api/review/stats", params=_q(days=days, store=store))
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@_user_cache(ttl=300)
 def get_rules(store: str | None = None) -> dict:
     return _call("GET", "/api/rules", params=_q(store=store))
 
 
-@st.cache_data(ttl=30, show_spinner=False)
+@_user_cache(ttl=30)
 def get_human_review(days: int = 7) -> dict:
     return _call("GET", "/api/human_review", params=_q(days=days))
 
 
-@st.cache_data(ttl=120, show_spinner=False)
+@_user_cache(ttl=120)
 def get_dispositions(store: str, day: str | None = None) -> list:
     return _call("GET", "/api/dispositions", params=_q(store=store, day=day))
 
 
-@st.cache_data(ttl=30, show_spinner=False)
+@_user_cache(ttl=30)
 def get_access_log(limit: int = 50) -> dict:
     """访问审计。缓存 30 秒：它是"实时在看谁"，等太久就没意义。"""
     return _call("GET", "/api/access_log", params=_q(limit=limit))
 
 
-@st.cache_data(ttl=120, show_spinner=False)
+@_user_cache(ttl=120)
 def get_trend(store: str, start: str, end: str) -> dict:
     return _call("GET", "/api/trend", params=_q(store=store, start=start, end=end))
 
@@ -229,18 +268,18 @@ def submit_human_review(target: str, decision: str, operator: str = "", note: st
 
 
 # ---------------- 身份 ----------------
-@st.cache_data(ttl=300, show_spinner=False)
+@_user_cache(ttl=300)
 def get_employees() -> dict:
     return _call("GET", "/api/employees")
 
 
-@st.cache_data(ttl=60, show_spinner=False)
+@_user_cache(ttl=60)
 def get_whoami() -> dict:
     return _call("GET", "/api/whoami")
 
 
 # ---------------- 参数（阈值） ----------------
-@st.cache_data(ttl=60, show_spinner=False)
+@_user_cache(ttl=60)
 def get_params(store: str | None = None) -> dict:
     return _call("GET", "/api/params", params=_q(store=store))
 
@@ -273,7 +312,7 @@ def submit_threshold_apply(store_id: str, reason: str,
     return out
 
 
-@st.cache_data(ttl=30, show_spinner=False)
+@_user_cache(ttl=30)
 def list_threshold_apply(limit: int = 50) -> dict:
     return _call("GET", "/api/threshold/apply", params=_q(limit=limit))
 
@@ -292,7 +331,7 @@ def decide_threshold_apply(apply_id: int, decision: str, param_key: str = "",
 
 
 # ---------------- 上传 ----------------
-@st.cache_data(ttl=600, show_spinner=False)
+@_user_cache(ttl=600)
 def get_upload_spec() -> dict:
     return _call("GET", "/api/upload/spec")
 
@@ -341,7 +380,7 @@ def upload_csv(table: str, filename: str, content: bytes, operator: str = "") ->
 
 
 # ---------------- 模型 ----------------
-@st.cache_data(ttl=60, show_spinner=False)
+@_user_cache(ttl=60)
 def get_llm_config() -> dict:
     return _call("GET", "/api/llm/config")
 
@@ -382,7 +421,7 @@ def ask_anomaly(anomaly_id: str, question: str, store: str, day: str,
                  payload={"question": question})
 
 
-@st.cache_data(ttl=30, show_spinner=False)
+@_user_cache(ttl=30)
 def get_agent_briefing(anomaly_id: str, store: str, day: str,
                        lookback: int) -> dict:
     """Agent 工作台的决策依据草稿：推荐人、理由、历史复盘、执行轨迹。"""
@@ -398,13 +437,13 @@ def push_anomaly(anomaly_id: str, store: str, day: str,
 
 
 # ---------------- 结构化复盘（模块二） ----------------
-@st.cache_data(ttl=30, show_spinner=False)
+@_user_cache(ttl=30)
 def get_post_mortem(anomaly_id: str) -> dict:
     """查已有复盘。没有时返回 {"exists": False}，不是异常。"""
     return _call("GET", f"/api/post_mortem/{anomaly_id}")
 
 
-@st.cache_data(ttl=60, show_spinner=False)
+@_user_cache(ttl=60)
 def list_post_mortem(limit: int = 20, store: str | None = None) -> dict:
     return _call("GET", "/api/post_mortem", params=_q(limit=limit, store=store))
 
@@ -443,7 +482,7 @@ def complete_anomaly(anomaly_id: str, store: str, day: str,
     return out
 
 
-@st.cache_data(ttl=30, show_spinner=False)
+@_user_cache(ttl=30)
 def rag_search(q: str, k: int = 3) -> dict:
     """检索历史复盘（模块三读侧），追问面板用来展示"依据哪些历史经验"。"""
     return _call("GET", "/api/rag/search", params=_q(q=q, k=k))
@@ -457,14 +496,14 @@ def rag_reindex() -> dict:
 
 
 # ---------------- 飞书卡片预览（模块一） ----------------
-@st.cache_data(ttl=60, show_spinner=False)
+@_user_cache(ttl=60)
 def get_feishu_preview(anomaly_id: str, store: str, day: str, lookback: int,
                        kind: str = "alert") -> dict:
     return _call("GET", f"/api/feishu/preview/{anomaly_id}",
                  params=_q(store=store, day=day, lookback=lookback, kind=kind))
 
 
-@st.cache_data(ttl=30, show_spinner=False)
+@_user_cache(ttl=30)
 def get_feishu_status() -> dict:
     """通道 / 长连接 / 配置是否齐全 —— 「协同」页要靠它说明"现在到底通没通"。"""
     return _call("GET", "/api/feishu/status")
@@ -506,7 +545,7 @@ def hq_reopen(anomaly_id: str, reason: str) -> dict:
     return out
 
 
-@st.cache_data(ttl=60, show_spinner=False)
+@_user_cache(ttl=60)
 def get_anomaly_log(store: str, day: str) -> dict:
     """当天全部异常（以检测日志 t_anomaly_log 为准）。"""
     return _call("GET", "/api/anomaly_log", params=_q(store=store, day=day))
@@ -514,7 +553,7 @@ def get_anomaly_log(store: str, day: str) -> dict:
 
 # ---------------- 账号管理（系统管理员） ----------------
 
-@st.cache_data(ttl=60, show_spinner=False)
+@_user_cache(ttl=60)
 def list_users() -> dict:
     """全部登录账号（不含密码哈希）。"""
     return _call("GET", "/api/users")
