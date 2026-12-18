@@ -155,7 +155,15 @@ DATA_UPLOAD_ROLES = OPS_WRITE_ROLES | {"store_manager"}
 AI_CONFIG_ROLES = set(SYSADMIN_ROLES)
 # 阈值数值的设置权只在这两个角色手里；店长只有申请权。
 THRESHOLD_DECIDERS = ("hq", "general_manager")
-THRESHOLD_DIRECTIONS = ("放宽报警线", "收紧报警线", "调整其他参数")
+THRESHOLD_DIRECTIONS = ("放宽预警线", "收紧预警线", "调整其他参数")
+# 库里历史申请存的是旧词「报警线」，读出来/新提交都统一成「预警线」；
+# 只是名称统一，判定逻辑与 direction 的业务含义没变。
+DIRECTION_ALIASES = {"放宽报警线": "放宽预警线", "收紧报警线": "收紧预警线"}
+
+
+def norm_direction(v: str | None) -> str:
+    t = str(v or "").strip() or "调整其他参数"
+    return DIRECTION_ALIASES.get(t, t)
 
 
 def _employee(email: str) -> dict:
@@ -1492,9 +1500,7 @@ def rules(store: str | None = None, user: dict = Depends(current_user)) -> dict:
     if not prm.empty:
         wide = prm.pivot_table(index="store_id", columns="param_key",
                               values="param_value", aggfunc="last").reset_index()
-        rename = {"store_id": "门店", "z_warn": "报警线σ", "z_critical": "严重线σ",
-                  "arrival_floor": "到店率地板", "lookback": "基线窗口",
-                  "cycle_floor": "周期地板", "count_alpha": "计数α", "min_denom": "最小分母"}
+        rename = {"store_id": "门店", **{k: v[0] for k, v in PARAM_META.items()}}
         wide = wide.rename(columns={k: v for k, v in rename.items() if k in wide.columns})
         configs = wide.to_dict("records")
 
@@ -1530,8 +1536,9 @@ def human_review_list(days: int = 7, user: dict = Depends(current_user)) -> dict
             continue
         item = dict(a)
         _sid = a.get("store_id") or "DEFAULT"
+        item["direction"] = norm_direction(a.get("direction"))
         item["default_plan"] = _default_threshold_change(
-            a.get("direction") or "调整其他参数", _sid)
+            item["direction"], _sid)
         # 总部审批时要能改选参数与数值：把该店当前生效值带出来，页面才算得出默认值与当前值
         item["effective"] = thresholds_for(_sid)
         applies_visible.append(item)
@@ -1541,7 +1548,8 @@ def human_review_list(days: int = 7, user: dict = Depends(current_user)) -> dict
         "approvals": apv,
         "threshold_applies": applies_visible,
         "can_decide_threshold": user["role"] in THRESHOLD_DECIDERS,
-        "param_meta": {k: {"label": v[0], "unit": v[1], "min": v[2], "max": v[3]}
+        "param_meta": {k: {"label": v[0], "unit": v[1], "min": v[2], "max": v[3],
+                           "desc": PARAM_DESC.get(k, "")}
                        for k, v in PARAM_META.items()},
     })
 
@@ -2102,25 +2110,39 @@ def snapshot_compat(store: str, day: str | None = None, lookback: int = 7,
 # 为什么不给"直接改阈值"的接口：阈值决定什么算异常，改它等于改判定标准。
 # 所以入口只有"提交变更单"，真正写库发生在人审批准那一刻。
 # ============================================================
+# 参数只改「人话名称」与单位说明，键名与判定算法一律不动（2026-12-18）。
+# 名称口径：预警线=达到就开始预警；严重线=达到就列为当天严重情况；
+# 其余三个「地板/α/分母/窗口」都是统计术语，总部看不懂，换成直白叫法。
 PARAM_META = {
-    "z_warn": ("报警线", "σ", 1.0, 6.0),
-    "z_critical": ("严重线", "σ", 1.5, 8.0),
-    "arrival_floor": ("到店率地板", "× 基线", 0.2, 1.0),
-    "cycle_floor": ("周期地板", "天", 1.0, 30.0),
-    "count_alpha": ("计数 α", "", 0.0001, 0.2),
-    "min_denom": ("最小分母", "单", 1.0, 200.0),
-    "lookback": ("基线窗口", "天", 3.0, 60.0),
+    "z_warn": ("预警线", "倍波动", 1.0, 6.0),
+    "z_critical": ("严重线", "倍波动", 1.5, 8.0),
+    "arrival_floor": ("到店率下限", "倍平时", 0.2, 1.0),
+    "cycle_floor": ("交付周期上限", "天", 1.0, 30.0),
+    "count_alpha": ("投诉件数预警概率", "", 0.0001, 0.2),
+    "min_denom": ("最少有效单量", "单", 1.0, 200.0),
+    "lookback": ("对比天数", "天", 3.0, 60.0),
+}
+
+PARAM_DESC = {
+    "z_warn": "达到这个指标开始预警：偏离平时超过这么多倍波动就报警；数值越小越敏感",
+    "z_critical": "达到这个指标列为当天严重情况：偏离平时超过这么多倍波动就判为「高」",
+    "arrival_floor": "到店率低于「平时水平的这个比例」就预警（0.55 = 平时的一半多一点）",
+    "cycle_floor": "平均交付比平时多等这么多天，就列为交付超时",
+    "count_alpha": "投诉件数的偶发概率低于这个数才预警；数值越小越严格（0.01 即 1%）",
+    "min_denom": "有效单量不足这个数时不判定异常，避免样本太少误报",
+    "lookback": "用过去多少天的数据来算「平时水平」",
 }
 
 
 def _default_threshold_change(direction: str, store_id: str) -> dict:
-    """按店长申请方向算出系统默认的调参动作（审批页直接展示，同意即生效）。
+    """按店长申请方向给出系统建议动作（仅供审批参考，实际数值由总部填写）。
 
     方向语义按店长的实际诉求定义：店长说"阈值过严、误报多"，要的是**更少报警**，
-    所以「放宽报警线」对应**抬高** z_warn（门槛更高、更难触发）。
+    所以「放宽预警线」对应**抬高** z_warn（门槛更高、更难触发）。
     """
     cur = thresholds_for(store_id)
-    if direction == "收紧报警线":
+    direction = norm_direction(direction)
+    if direction == "收紧预警线":
         key = "z_warn"
         lo, hi = PARAM_META[key][2], PARAM_META[key][3]
         old = float(cur.get(key) or 3.0)
@@ -2256,7 +2278,8 @@ def params(store: str | None = None, user: dict = Depends(current_user)) -> dict
     return _clean({
         "store": target,
         "effective": thresholds_for(target),
-        "meta": {k: {"label": v[0], "unit": v[1], "min": v[2], "max": v[3]}
+        "meta": {k: {"label": v[0], "unit": v[1], "min": v[2], "max": v[3],
+                     "desc": PARAM_DESC.get(k, "")}
                  for k, v in PARAM_META.items()},
         "overrides": overrides,
         "stores": visible,
@@ -2514,7 +2537,7 @@ class ThresholdApplyIn(BaseModel):
     @field_validator("direction")
     @classmethod
     def _direction(cls, v: str) -> str:
-        v = (v or "").strip() or "调整其他参数"
+        v = norm_direction(v)
         if v not in THRESHOLD_DIRECTIONS:
             raise ValueError(f"方向只能是：{'、'.join(THRESHOLD_DIRECTIONS)}")
         return v
@@ -2571,7 +2594,13 @@ def list_threshold_apply(limit: int = 50, user: dict = Depends(current_user)) ->
             "FROM fact_threshold_apply ORDER BY apply_id DESC LIMIT :n"),
             {"n": max(1, min(int(limit), 200))})]
     visible = set(_visible_stores(user))
-    items = [r for r in rows if r["store_id"] in visible]
+    items = []
+    for r in rows:
+        if r["store_id"] not in visible:
+            continue
+        r = dict(r)
+        r["direction"] = norm_direction(r.get("direction"))
+        items.append(r)
     return _clean({"count": len(items), "items": items})
 
 

@@ -50,9 +50,9 @@ METRIC_DEFAULTS = {"hint": "", "better": "up", "unit": "day", "note": "", "issue
                    "baseline_days": 0, "window_days": 7, "available": True}
 STRETCH = {"width": "stretch"}
 # 与后端 THRESHOLD_DIRECTIONS 保持一致：店长只选方向，不填数值
-THRESHOLD_DIRECTIONS = ("放宽报警线", "收紧报警线", "调整其他参数")
+THRESHOLD_DIRECTIONS = ("放宽预警线", "收紧预警线", "调整其他参数")
 # 误报理由里出现这些词，就引导去走正式的阈值申请流程
-THRESHOLD_HINT_WORDS = ("阈值", "报警线", "太严", "过严", "太高", "过高", "误报率")
+THRESHOLD_HINT_WORDS = ("阈值", "预警线", "报警线", "太严", "过严", "太高", "过高", "误报率")
 
 
 def _tag_cls(status: str) -> str:
@@ -435,8 +435,9 @@ with st.sidebar:
         st.markdown(
             f"- 动态基线：比率/天数型取过去 **{lookback}** 天的**中位数**，"
             f"波动尺度 **1.4826×MAD**\n"
-            f"- 报警线：偏离中位数 **{boot['thresholds'].get('z_warn', 3.0):.1f}σ**\n"
-            f"- 计数型（投诉件数）：**Poisson 上尾 < {boot['thresholds'].get('count_alpha', 0.01):.2%}**\n"
+            f"- 预警线：偏离平时 **{boot['thresholds'].get('z_warn', 3.0):.1f} 倍波动**开始预警；"
+            f"严重线 **{boot['thresholds'].get('z_critical', 4.0):.1f} 倍波动**列为当天严重\n"
+            f"- 投诉件数：偶然概率低于 **{boot['thresholds'].get('count_alpha', 0.01):.2%}** 才预警（越小越严格）\n"
             f"- 数据截止：**{cn_date(day)}**（T-1 闭店汇总后才出数）")
 
 # ============================================================
@@ -1051,7 +1052,7 @@ def _trend_bar(t: dict) -> None:
     st.markdown(
         f'<div class="dt-trend"><b>{_html.escape(title)}</b>'
         + _html.escape("".join(parts))
-        + "　—— 单日变化都没越报警线，所以按趋势判定。</div>",
+        + "　—— 单日变化都没越预警线，所以按趋势判定。</div>",
         unsafe_allow_html=True)
 
 
@@ -2780,7 +2781,8 @@ def page_review() -> None:
                 _pk = st.selectbox(
                     "调整哪个参数", _keys, index=_keys.index(_plan_key),
                     format_func=lambda k: (
-                        f'{_pmeta.get(k, {}).get("label", k)}（{_pmeta.get(k, {}).get("unit") or "值"}）'),
+                        f'{_pmeta.get(k, {}).get("label", k)}'
+                        + (f'（{_pmeta.get(k, {}).get("unit")}）' if _pmeta.get(k, {}).get("unit") else "")),
                     key=f"thr_pk_{_aid}")
             _m = _pmeta.get(_pk) or {"label": _pk, "unit": "", "min": 0.0, "max": 1000000.0}
             _lo, _hi = float(_m.get("min", 0.0)), float(_m.get("max", 1000000.0))
@@ -2798,7 +2800,8 @@ def page_review() -> None:
             with fc3:
                 _note = st.text_input("审批备注（可选）", key=f"thr_note_{_aid}",
                                       placeholder="如：结合近 7 天误报情况调整")
-            st.caption(f'当前生效：{_cur}{_m.get("unit") or ""}　·　'
+            st.caption(f'说明：{_m.get("desc") or "—"}　·　'
+                       f'当前生效：{_cur}{_m.get("unit") or ""}　·　'
                        f'可调范围：{_lo} ~ {_hi}{_m.get("unit") or ""}　·　'
                        f'申请方向：{a.get("direction") or "—"}（{_plan_txt}）')
             bc1, bc2 = st.columns([1, 1])
@@ -3443,7 +3446,7 @@ def page_settings() -> None:
                         "如需调整，请走总部「人审与审批」流程。")
             else:
                 st.info("你是店长：参数只读。要调整请发起申请并写清业务理由；"
-                        "总部在「人审与审批」按申请方向自动调参。")
+                        "总部在「人审与审批」审批时决定改哪个参数、改成多少。")
 
         # 门店选择：总部可切换；店长置灰并锁定本店
         all_stores = pdata.get("stores") or [store]
@@ -3469,6 +3472,11 @@ def page_settings() -> None:
         if target != "DEFAULT":
             st.caption(f"当前只影响 {target}；未覆盖的门店继承 DEFAULT。")
 
+        with st.expander("这些参数分别是什么意思？", expanded=False):
+            for _k, _m in meta.items():
+                _u = f"（{_m.get('unit')}）" if _m.get("unit") else ""
+                st.markdown(f'- **{_m.get("label", _k)}**{_u}：{_m.get("desc") or ""}')
+
         # 7 个参数统一包在一个 form 里，底部只有一个提交按钮
         with st.form(f"thr_form_{target}", border=True):
             cols = st.columns(3)
@@ -3479,11 +3487,15 @@ def page_settings() -> None:
                     lo, hi = float(m["min"]), float(m["max"])
                     step = 0.0001 if hi <= 0.5 else 0.1
                     fmt = "%.4f" if hi <= 0.5 else ("%.0f" if hi >= 50 else "%.2f")
+                    _lbl = f'{m["label"]}（{m["unit"]}）' if m.get("unit") else str(m["label"])
+                    _help = m.get("desc") or None
+                    if not can_set:
+                        _help = ((m.get("desc") + "；") if m.get("desc") else "") + \
+                                "只读：店长无权直接设置参数，请发起申请"
                     values[k] = st.number_input(
-                        f'{m["label"]}（{m["unit"] or "值"}）', min_value=lo, max_value=hi,
+                        _lbl, min_value=lo, max_value=hi,
                         value=float(cur) if cur is not None else lo,
-                        step=step, format=fmt, disabled=not can_set,
-                        help=None if can_set else "只读：店长无权直接设置参数，请发起申请")
+                        step=step, format=fmt, disabled=not can_set, help=_help)
             saved = (st.form_submit_button("保存并应用全部配置", type="primary", **STRETCH)
                      if can_set else False)
         if saved:
@@ -3502,7 +3514,10 @@ def page_settings() -> None:
         st.markdown("**门店差异（只存与 DEFAULT 不同的）**")
         ov = [o for o in cfg_data.get("overrides") or [] if o["store_id"] != "DEFAULT"]
         if ov:
-            st.dataframe([{"门店": o["store_id"], "参数": o["param_key"], "值": o["param_value"],
+            st.dataframe([{"门店": o["store_id"],
+                           "参数": (meta.get(o["param_key"]) or {}).get("label", o["param_key"]),
+                           "值": o["param_value"],
+                           "单位": (meta.get(o["param_key"]) or {}).get("unit", ""),
                            "修改人": o.get("updated_by"), "时间": o.get("updated_at")}
                           for o in ov], hide_index=True, **STRETCH)
         else:
