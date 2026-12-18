@@ -189,7 +189,7 @@ class Store(Base):
 
 
 class Experience(Base):
-    """待审经验（fact_experience）。审核通过才注入追问上下文，防脏知识污染。"""
+    """待审经验（fact_experience）。店长忽略并写理由 → pending 候选 → 总部审核 → active 入检索库。"""
 
     __tablename__ = "fact_experience"
 
@@ -199,6 +199,14 @@ class Experience(Base):
     scope: Mapped[str | None] = mapped_column(String(32), default="global")
     status: Mapped[str | None] = mapped_column(String(16), default="pending")
     created_at: Mapped[str | None] = mapped_column(String(19))
+    # 2026-12-18：原来的经验只被读，没人写、也没人消费；补全来源与审核留痕
+    anomaly_id: Mapped[str | None] = mapped_column(String(64))
+    store_id: Mapped[str | None] = mapped_column(String(16))
+    reviewed_by: Mapped[str | None] = mapped_column(String(64))
+    reviewed_at: Mapped[str | None] = mapped_column(String(19))
+    review_note: Mapped[str | None] = mapped_column(String(300))
+    vector_id: Mapped[str | None] = mapped_column(String(64))
+    updated_at: Mapped[str | None] = mapped_column(String(19))
 
 
 class Approval(Base):

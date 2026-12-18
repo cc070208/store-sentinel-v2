@@ -1515,8 +1515,9 @@ def rules(store: str | None = None, user: dict = Depends(current_user)) -> dict:
 def human_review_list(days: int = 7, user: dict = Depends(current_user)) -> dict:
     with engine.connect() as conn:
         pend = [dict(r._mapping) for r in conn.execute(text(
-            "SELECT exp_id, text, source, scope, status, created_at "
-            "FROM fact_experience WHERE status='pending' ORDER BY exp_id DESC"))]
+            "SELECT exp_id, text, source, scope, status, created_at, "
+            "anomaly_id, store_id FROM fact_experience "
+            "WHERE status='pending' ORDER BY exp_id DESC"))]
         apv = [dict(r._mapping) for r in conn.execute(text(
             "SELECT approval_id, rules, note, version, status, submitted_by, submitted_at, "
             "param_key, new_value, store_id, applied_at "
@@ -1529,6 +1530,11 @@ def human_review_list(days: int = 7, user: dict = Depends(current_user)) -> dict
     start, end = _window(days)
     breakdown = _rule_breakdown(start, end, None)
     visible = set(_visible_stores(user))
+    # 待审经验按门店过滤：店长只看本店的候选，总部看全部；global/未标门店的旧数据保留
+    pend = [p for p in pend
+            if not (str(p.get("store_id") or p.get("scope") or "").strip())
+            or str(p.get("store_id") or p.get("scope") or "").strip() == "global"
+            or str(p.get("store_id") or p.get("scope") or "").strip() in visible]
     applies_visible = []
     for a in applies:
         # 阈值申请按门店权限过滤：店长在人审页也看不到别店的申请理由
@@ -1562,22 +1568,42 @@ def human_review(body: HumanReviewRequest, db: Session = Depends(get_db),
     ⚠️ 之前这里没有 `Depends(current_user)` —— 任何人不带身份就能提交审批意见，
     等于把「谁能改规则」这道闸门整个拿掉了。审批类接口必须认证 + 限角色。
     """
-    if user["role"] not in ("hq", "general_manager", "auditor"):
+    # 经验/变更审核是业务决定，只归总部（总经理）；审计只读、不得批准（2026-12-18）
+    if user["role"] not in ("hq", "general_manager"):
         raise HTTPException(status_code=403,
-                            detail="只有总部/总经理/审计可提交人审结论")
+                            detail="只有总部（总经理）可以提交人审结论")
     if body.target == "experience":
         if body.exp_id is None:
             raise HTTPException(status_code=422, detail="target=experience 时 exp_id 必填")
         exp = db.get(Experience, body.exp_id)
         if exp is None:
             raise HTTPException(status_code=404, detail=f"经验 #{body.exp_id} 不存在")
+        if str(exp.status or "") != "pending":
+            raise HTTPException(status_code=409,
+                                detail=f"经验 #{exp.exp_id} 已处理过（当前 {exp.status}）")
         before = exp.status
-        exp.status = "active" if body.decision == "approve" else "rejected"
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        actor = str(user.get("email") or "")
+        exp.reviewed_by = actor
+        exp.reviewed_at = now
+        exp.review_note = str(body.note or "").strip()[:300]
+        exp.updated_at = now
+        if body.decision == "approve":
+            exp.status = "active"
+            db.commit()
+            db.refresh(exp)
+            vec = _index_experience(db, exp)
+            return {"ok": True, "target": "experience", "exp_id": exp.exp_id,
+                    "status_before": before, "status_after": exp.status,
+                    "vectorized": bool(vec.get("ok")),
+                    "msg": (f"经验 #{exp.exp_id} 已通过并写入经验检索库"
+                            if vec.get("ok") else
+                            f"经验 #{exp.exp_id} 已通过（经验库写入待重试）")}
+        exp.status = "rejected"
         db.commit()
         return {"ok": True, "target": "experience", "exp_id": exp.exp_id,
                 "status_before": before, "status_after": exp.status,
-                "msg": f"经验 #{exp.exp_id} 已启用" if body.decision == "approve"
-                       else f"经验 #{exp.exp_id} 已归档"}
+                "msg": f"经验 #{exp.exp_id} 已驳回"}
 
     if body.approval_id is None:
         raise HTTPException(status_code=422, detail="target=threshold 时 approval_id 必填")
@@ -1716,6 +1742,37 @@ def list_dispositions(store: str, day: str | None = None,
         "role": r.owner_role, "reason": r.reason,
         "status_before": r.status_before, "status_after": r.status_after, "at": r.at,
     } for r in rows])
+
+
+def _capture_ignore_experience(db: Session, anomaly_id: str, store: str,
+                               reason: str) -> dict | None:
+    """店长把异常判为误报并写明理由 → 生成一条待审经验候选（同一异常只建一次）。
+
+    为什么挂在这里：_write_disposition 是处置动作的唯一入口（页面、飞书回调、
+    脚本都走它），在这里写候选不会漏；失败只记日志，绝不能挡住「已忽略」落库。
+    """
+    reason = str(reason or "").strip()
+    if len(reason) < 4:
+        return None
+    existing = db.scalars(select(Experience).where(
+        Experience.anomaly_id == anomaly_id,
+        Experience.status.in_(("pending", "active"))).limit(1)).first()
+    if existing is not None:
+        return {"ok": True, "skipped": True, "exp_id": existing.exp_id}
+    log = db.scalars(select(AnomalyLog).where(
+        AnomalyLog.anomaly_id == anomaly_id).limit(1)).first()
+    title = str(getattr(log, "title", "") or "经营异常").strip()
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    row = Experience(
+        text=f"【{title}】店长反馈：{reason}"[:255],
+        source=f"feedback:{anomaly_id}", scope=store or "global",
+        status="pending", created_at=now, anomaly_id=anomaly_id,
+        store_id=store or None, updated_at=now,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return {"ok": True, "exp_id": row.exp_id, "status": "pending"}
 
 
 def _write_disposition(db: Session, anomaly_id: str, store: str, day: str,
@@ -1865,6 +1922,17 @@ def _write_disposition(db: Session, anomaly_id: str, store: str, day: str,
         out["feishu"] = {"ok": True, "skipped": "group-not-bound", "detail": str(exc)}
     except Exception as exc:
         out["feishu"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    # ---- 误报理由 → 待审经验候选（2026-12-18 接通） ----
+    # 忽略是唯一带「为什么不是问题」的业务理由的动作；把理由沉淀成候选经验，
+    # 由总部审核后再进检索库。写候选失败只降级，不让处置失败。
+    if action == "已忽略":
+        try:
+            exp_out = _capture_ignore_experience(db, anomaly_id, store, str(reason or ""))
+            if exp_out:
+                out["experience"] = exp_out
+        except Exception as exc:
+            print(f"[experience] 候选经验写入失败：{type(exc).__name__}: {exc}")
     return out
 
 
@@ -3161,7 +3229,7 @@ def _history_context(detail: dict, question: str, user: dict) -> tuple[str, list
             f"{md.get('title') or '历史复盘'}] {str(it.get('text') or '')[:300]}")
     if not lines:
         return "", []
-    return ("【历史复盘检索结果（仅供参考，未必适用于本次情况）】\n"
+    return ("【历史经验检索结果（含复盘与已审误报经验，仅供参考，未必适用于本次情况）】\n"
             + "\n".join(lines) + "\n"), refs
 
 
@@ -3582,6 +3650,39 @@ def _index_post_mortem(row: PostMortem) -> dict:
         return {"ok": False, "msg": str(exc)}
 
 
+def _index_experience(db: Session, exp: Experience) -> dict:
+    """把已通过审核的误报经验写进检索库（与复盘同一集合，metadata.doc_type=experience）。
+
+    best-effort：向量库不可用只留 vector_id 为空（页面显示待重试），
+    启动/手动重建索引时会自动补齐。
+    """
+    try:
+        import rag_store
+        txt = str(exp.text or "").strip()
+        if not txt:
+            return {"ok": False, "msg": "空文本，跳过"}
+        title = "误报经验"
+        if txt.startswith("【") and "】" in txt:
+            title = txt[1:txt.find("】")].strip() or title
+        meta = {
+            "doc_type": "experience",
+            "exp_id": str(exp.exp_id),
+            "anomaly_id": str(exp.anomaly_id or ""),
+            "store_id": str(exp.store_id or ""),
+            "biz_date": str(exp.created_at or "")[:10],
+            "title": title,
+        }
+        meta = {k: v for k, v in meta.items() if v}
+        res = rag_store.add_to_memory(txt, meta, doc_id=f"exp-{exp.exp_id}")
+        if res.get("ok") and res.get("id"):
+            exp.vector_id = str(res["id"])
+            db.commit()
+        return res
+    except Exception as exc:
+        print(f"[rag] 经验入库失败：{type(exc).__name__}: {exc}")
+        return {"ok": False, "msg": f"{type(exc).__name__}: {exc}"}
+
+
 def _reindex_missing(db: Session | None = None, force: bool = False) -> dict:
     """补齐经验库索引（幂等）。
 
@@ -3604,12 +3705,30 @@ def _reindex_missing(db: Session | None = None, force: bool = False) -> dict:
             if vec.get("ok") and vec.get("id"):
                 row.vector_id = str(vec["id"])
                 indexed += 1
-        if indexed:
+        # 已通过审核的误报经验也要能进检索：只补有门店归属的 active 记录
+        estmt = select(Experience).where(
+            Experience.status == "active",
+            Experience.store_id.is_not(None), Experience.store_id != "")
+        if not force:
+            estmt = estmt.where(or_(Experience.vector_id.is_(None),
+                                    Experience.vector_id == ""))
+        exps = db.scalars(estmt).all()
+        exp_ok = 0
+        for exp in exps:
+            vec = _index_experience(db, exp)
+            if vec.get("ok") and vec.get("id"):
+                exp.vector_id = str(vec["id"])
+                exp_ok += 1
+        if indexed or exp_ok:
             db.commit()
-        return {"total": len(rows), "indexed": indexed,
-                "failed": len(rows) - indexed,
-                "msg": (f"已补索引 {indexed}/{len(rows)} 条"
-                        if not force else f"已重建 {indexed}/{len(rows)} 条")}
+        total = len(rows) + len(exps)
+        ok_n = indexed + exp_ok
+        verb = "已重建" if force else "已补索引"
+        return {"total": total, "indexed": ok_n, "failed": total - ok_n,
+                "post_mortem": {"total": len(rows), "indexed": indexed},
+                "experience": {"total": len(exps), "indexed": exp_ok},
+                "msg": (f"{verb} {ok_n}/{total} 条"
+                        f"（复盘 {indexed}/{len(rows)} · 经验 {exp_ok}/{len(exps)}）")}
     except Exception as exc:
         print(f"[rag] 补索引失败：{type(exc).__name__}: {exc}")
         return {"total": 0, "indexed": 0, "failed": 0,
