@@ -1529,8 +1529,11 @@ def human_review_list(days: int = 7, user: dict = Depends(current_user)) -> dict
         if a.get("store_id") not in visible:
             continue
         item = dict(a)
+        _sid = a.get("store_id") or "DEFAULT"
         item["default_plan"] = _default_threshold_change(
-            a.get("direction") or "调整其他参数", a.get("store_id") or "DEFAULT")
+            a.get("direction") or "调整其他参数", _sid)
+        # 总部审批时要能改选参数与数值：把该店当前生效值带出来，页面才算得出默认值与当前值
+        item["effective"] = thresholds_for(_sid)
         applies_visible.append(item)
     return _clean({
         "pending_experiences": pend,
@@ -1538,6 +1541,8 @@ def human_review_list(days: int = 7, user: dict = Depends(current_user)) -> dict
         "approvals": apv,
         "threshold_applies": applies_visible,
         "can_decide_threshold": user["role"] in THRESHOLD_DECIDERS,
+        "param_meta": {k: {"label": v[0], "unit": v[1], "min": v[2], "max": v[3]}
+                       for k, v in PARAM_META.items()},
     })
 
 
@@ -2586,21 +2591,22 @@ def decide_threshold_apply(apply_id: int, body: ThresholdDecisionIn,
     operator = (body.operator or "").strip() or user["email"]
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     if body.decision == "approve":
-        # 默认动作由申请方向决定；总部没填微调值就按系统建议执行，
-        # 不需要在审批页再把参数手动敲一遍。
-        plan = _default_threshold_change(rec.direction or "调整其他参数", rec.store_id)
-        key = (body.param_key or "").strip() or plan["param_key"]
-        value = (float(body.new_value) if body.new_value is not None
-                 else float(plan["new_value"]))
+        # 审批必须由总部明确决定"改哪个参数、改成多少"：
+        # 申请方向只是店长的诉求，不能替总部做数值决定（以前不填值会按方向固定 +0.5）。
+        key = (body.param_key or "").strip()
         if key not in PARAM_META:
-            raise HTTPException(status_code=422, detail="请选择一个有效的参数")
+            raise HTTPException(status_code=422, detail="请在审批时选择要调整的阈值参数")
+        if body.new_value is None:
+            raise HTTPException(status_code=422,
+                                detail="请在审批时填写生效值（由总部决定，不套用固定值）")
         label, unit, lo, hi = PARAM_META[key]
+        value = float(body.new_value)
         if not (lo <= value <= hi):
             raise HTTPException(status_code=422, detail=f"{label} 应在 {lo} ~ {hi} 之间")
+        old_value = thresholds_for(rec.store_id).get(key)
         _apply_param(key, rec.store_id, value, operator)
         rec.param_key, rec.new_value, rec.status = key, value, "已通过"
-        source = "微调" if body.new_value is not None else "按申请方向自动"
-        msg = f"{source}生效：{rec.store_id} · {label} {plan['old_value']} → {value}{unit}"
+        msg = f"审批通过并生效：{rec.store_id} · {label} {old_value} → {value}{unit}"
     else:
         rec.status = "已驳回"
         msg = f"申请 #{apply_id} 已驳回，参数未改动"
