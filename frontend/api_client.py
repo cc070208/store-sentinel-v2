@@ -307,6 +307,23 @@ def bulk_param_change(store_id: str, values: dict[str, float],
     return out
 
 
+def create_store(store_id: str, name: str, region: str,
+                 thresholds: dict[str, float] | None = None) -> dict:
+    """系统管理员新增门店并初始化阈值参数（仅 sysadmin）。"""
+    out = _call("POST", "/api/stores", payload={
+        "store_id": store_id, "name": name, "region": region or "",
+        "thresholds": {str(k): float(v) for k, v in (thresholds or {}).items()}})
+    clear_cache()
+    return out
+
+
+def init_store_params(store_id: str = "") -> dict:
+    """给门店补齐缺失的阈值参数；store_id 为空表示全部门店（仅 sysadmin）。"""
+    out = _call("POST", "/api/params/init", payload={"store_id": store_id or ""})
+    clear_cache()
+    return out
+
+
 # ---------------- 阈值调整申请（店长申请 / 总经理审批） ----------------
 def submit_threshold_apply(store_id: str, reason: str,
                            direction: str = "调整其他参数") -> dict:
