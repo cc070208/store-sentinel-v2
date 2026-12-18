@@ -855,6 +855,77 @@ def _sec(title: str, note: str = "") -> None:
                 unsafe_allow_html=True)
 
 
+_TIME_RANGE_OPTS = ("全部", "今天", "近7天", "近30天", "自定义")
+
+
+def _time_query(rows: list[dict], field: str, key: str, default: str = "全部"):
+    """记录表的时间查询：返回 (按时间倒序的命中记录, 区间标签)。
+
+    项目里所有带时间的记录列表共用同一套口径：全部 / 今天 / 近7天 / 近30天 /
+    自定义起止日期。默认「全部」——不能因为默认筛了 7 天就让人以为旧记录丢了。
+    """
+    opts = list(_TIME_RANGE_OPTS)
+    idx = opts.index(default) if default in opts else 0
+    c1, c2 = st.columns([1.1, 2.4])
+    with c1:
+        pick = st.selectbox("按时间查询", opts, index=idx, key=f"{key}_range")
+    today = date.today()
+    start = end = None
+    if pick == "今天":
+        start = end = today
+    elif pick == "近7天":
+        start, end = today - timedelta(days=6), today
+    elif pick == "近30天":
+        start, end = today - timedelta(days=29), today
+    elif pick == "自定义":
+        with c2:
+            picked = st.date_input("自定义起止日期",
+                                   value=(today - timedelta(days=6), today),
+                                   key=f"{key}_custom")
+        if isinstance(picked, (tuple, list)):
+            if len(picked) >= 1 and picked[0]:
+                start = picked[0]
+            if len(picked) >= 2 and picked[1]:
+                end = picked[1]
+            else:
+                end = start
+        else:
+            start = end = picked
+    out = []
+    for r in rows:
+        raw = str(r.get(field) or "")
+        try:
+            d = date.fromisoformat(raw[:10])
+        except Exception:
+            d = None
+        if start is not None and (d is None or d < start):
+            continue
+        if end is not None and (d is None or d > end):
+            continue
+        out.append(r)
+    out.sort(key=lambda r: str(r.get(field) or ""), reverse=True)
+    label = pick if pick != "自定义" else f"{start or '…'} ~ {end or '…'}"
+    return out, label
+
+
+def _render_timed(rows: list[dict], field: str, empty: str = "暂无记录") -> None:
+    """按日期分组展示记录：每天一个小节头（几条）+ 表，日期从新到旧。"""
+    if not rows:
+        st.caption(empty)
+        return
+    groups: dict[str, list[dict]] = {}
+    for r in rows:
+        day = str(r.get(field) or "")[:10] or "时间未知"
+        groups.setdefault(day, []).append(r)
+    days = sorted((d for d in groups if d != "时间未知"), reverse=True)
+    if "时间未知" in groups:
+        days.append("时间未知")
+    for day in days:
+        rs = groups[day]
+        _sec(cn_date(day) if day != "时间未知" else day, f"共 {len(rs)} 条")
+        st.dataframe(rs, hide_index=True, **STRETCH)
+
+
 def _verdict_strip(att: dict, srows: list[dict], scan: dict, n_adv: int,
                    sev: str, atype: str = "", metric_key: str = "",
                    card: dict | None = None, metric: dict | None = None,
@@ -2681,68 +2752,106 @@ def page_review() -> None:
         with c2:
             st.caption("店长：去「系统配置 → ①」发起申请　总经理：在「人审与审批」里决定")
 
-    _sec("待审批的阈值申请", "只做决策：按申请方向一键通过或驳回")
+    _sec("待审批的阈值申请", "由总部决定改哪个参数、改成多少；同意后立即生效并留痕")
     if not applies:
         _empty("没有待审批申请", "店长可在「系统配置 → ① 阈值参数」发起，理由必填。")
+    _pmeta = data.get("param_meta") or {}
     for a in applies:
         plan = a.get("default_plan") or {}
-        agree = ("同意放宽" if a.get("direction") == "放宽报警线"
-                 else ("同意收紧" if a.get("direction") == "收紧报警线" else "同意调整"))
-        c1, c2, c3 = st.columns([5, 1, 1])
-        with c1:
-            st.markdown(
-                f'**#{a["apply_id"]}**　{a.get("store_id")} · {a.get("applicant")}'
-                f' · {a.get("created_at") or ""}')
-            st.markdown(f'业务理由：{a.get("reason") or "—"}')
-            st.caption(f'申请方向：{a.get("direction") or "—"}'
-                       f'　→　系统默认动作：**{plan.get("description") or "—"}**')
-        with c2:
-            if st.button(agree, key=f"thr_yes_{a['apply_id']}", type="primary",
-                         **STRETCH, disabled=not can_decide,
-                         help=None if can_decide else "只有总部可以审批阈值申请"):
-                out, e = _guard(api.decide_threshold_apply, a["apply_id"], "approve",
-                                "", None, "按申请方向自动调参", who["email"])
+        eff = a.get("effective") or {}
+        _aid = a["apply_id"]
+        st.markdown(
+            f'**#{_aid}**　{a.get("store_id")} · {a.get("applicant")}'
+            f' · {a.get("created_at") or ""}')
+        st.markdown(f'业务理由：{a.get("reason") or "—"}')
+        _lbl_default = f'{_pmeta.get(plan.get("param_key"), {}).get("label", plan.get("param_key") or "—")}'
+        _plan_txt = plan.get("description") or "—"
+        st.caption(f'申请方向：{a.get("direction") or "—"}　·　系统建议（仅供参考，以你填写为准）：{_plan_txt}')
+        if not can_decide:
+            st.caption("你是店长：只能查看申请状态；参数与数值由总部审批时决定。")
+            st.divider()
+            continue
+        with st.form(f"thr_decide_{_aid}", border=True):
+            fc1, fc2, fc3 = st.columns([1.7, 1.1, 1.7])
+            _keys = list(_pmeta) or ["z_warn", "z_critical", "arrival_floor",
+                                     "cycle_floor", "count_alpha", "min_denom", "lookback"]
+            _plan_key = plan.get("param_key") if plan.get("param_key") in _keys else _keys[0]
+            with fc1:
+                _pk = st.selectbox(
+                    "调整哪个参数", _keys, index=_keys.index(_plan_key),
+                    format_func=lambda k: (
+                        f'{_pmeta.get(k, {}).get("label", k)}（{_pmeta.get(k, {}).get("unit") or "值"}）'),
+                    key=f"thr_pk_{_aid}")
+            _m = _pmeta.get(_pk) or {"label": _pk, "unit": "", "min": 0.0, "max": 1000000.0}
+            _lo, _hi = float(_m.get("min", 0.0)), float(_m.get("max", 1000000.0))
+            _cur = eff.get(_pk)
+            _cur = float(_cur) if _cur is not None else float(plan.get("new_value") or _lo)
+            _use_plan = (_pk == plan.get("param_key") and plan.get("new_value") is not None)
+            _def_val = float(plan.get("new_value")) if _use_plan else _cur
+            _def_val = max(_lo, min(_hi, _def_val))
+            _step = 0.0001 if _hi <= 0.5 else 0.1
+            _fmt = "%.4f" if _hi <= 0.5 else ("%.0f" if _hi >= 50 else "%.2f")
+            with fc2:
+                _newv = st.number_input("生效值", min_value=_lo, max_value=_hi,
+                                        value=_def_val, step=_step, format=_fmt,
+                                        key=f"thr_val_{_aid}_{_pk}")
+            with fc3:
+                _note = st.text_input("审批备注（可选）", key=f"thr_note_{_aid}",
+                                      placeholder="如：结合近 7 天误报情况调整")
+            st.caption(f'当前生效：{_cur}{_m.get("unit") or ""}　·　'
+                       f'可调范围：{_lo} ~ {_hi}{_m.get("unit") or ""}　·　'
+                       f'申请方向：{a.get("direction") or "—"}（{_plan_txt}）')
+            bc1, bc2 = st.columns([1, 1])
+            _ok = bc1.form_submit_button("同意并生效", type="primary", **STRETCH)
+            _no = bc2.form_submit_button("驳回", **STRETCH)
+            if _ok:
+                out, e = _guard(api.decide_threshold_apply, _aid, "approve",
+                                _pk, float(_newv), _note.strip(), who["email"])
                 if e:
                     st.error(e)
                 else:
                     st.session_state["flash"] = ("success", out.get("msg", "已通过"))
                     st.rerun()
-        with c3:
-            if st.button("驳回", key=f"thr_no_{a['apply_id']}", **STRETCH,
-                         disabled=not can_decide):
-                out, e = _guard(api.decide_threshold_apply, a["apply_id"], "reject",
-                                "", None, "申请驳回", who["email"])
+            if _no:
+                out, e = _guard(api.decide_threshold_apply, _aid, "reject",
+                                "", None, _note.strip() or "申请驳回", who["email"])
                 if e:
                     st.error(e)
                 else:
                     st.session_state["flash"] = ("warning", out.get("msg", "已驳回"))
                     st.rerun()
-    if not can_decide:
-        st.caption("你是店长：只能查看申请状态；总部在这里一键决策。")
+        st.divider()
 
-    _sec("审批记录", "每一次参数变动都能回溯到人和理由")
+    _sec("审批记录", "每一次参数变动都能回溯到人和理由；按时间查询，按日期分组")
     done_applies = [a for a in data.get("threshold_applies") or []
                     if a.get("status") != "待审批"]
     if done_applies:
         # None 会原样打印成 "None"，看着像数据坏了；空值统一显示成 "—"
-        st.dataframe([{"申请号": a["apply_id"], "门店": a.get("store_id"),
+        _done_rows = [{"申请号": a["apply_id"], "门店": a.get("store_id"),
                        "申请人": a.get("applicant"), "业务理由": a.get("reason"),
                        "方向": a.get("direction"), "状态": a.get("status"),
                        "审批人": a.get("decided_by") or "—",
                        "参数": a.get("param_key") or "—",
                        "生效值": "—" if a.get("new_value") is None else a.get("new_value"),
                        "审批备注": a.get("approval_note") or "—",
-                       "时间": a.get("decided_at")}
-                      for a in done_applies], hide_index=True, **STRETCH)
+                       "时间": a.get("decided_at") or a.get("created_at") or ""}
+                      for a in done_applies]
+        _hit, _lab = _time_query(_done_rows, "时间", "appr_done")
+        st.caption(f"审批记录：{len(_hit)} 条（{_lab}）")
+        _render_timed(_hit, "时间", f"{_lab}内没有审批记录。")
     else:
         st.caption("暂无阈值申请处理记录。")
     apv = data.get("approvals") or []
     if apv:
-        st.caption("旧版变更单记录：")
-        st.dataframe([{"编号": a["approval_id"], "规则": a.get("rules"), "版本": a.get("version"),
-                       "状态": a.get("status"), "提交人": a.get("submitted_by"),
-                       "时间": a.get("submitted_at"), "说明": a.get("note")}
-                      for a in apv], hide_index=True, **STRETCH)
+        _sec("参数变更单记录", "调参、批量保存、门店建档与阈值初始化留痕；按时间查询")
+        _apv_rows = [{"编号": a["approval_id"], "规则": a.get("rules"), "版本": a.get("version"),
+                      "状态": a.get("status"), "提交人": a.get("submitted_by"),
+                      "时间": a.get("submitted_at") or a.get("applied_at") or "",
+                      "说明": a.get("note")}
+                     for a in apv]
+        _hit2, _lab2 = _time_query(_apv_rows, "时间", "appr_apv")
+        st.caption(f"变更单记录：{len(_hit2)} 条（{_lab2}）")
+        _render_timed(_hit2, "时间", f"{_lab2}内没有变更单记录。")
 
 
 # ============================================================
@@ -3098,15 +3207,18 @@ def page_health() -> None:
     if not rows:
         _empty("暂无留痕", "还没有任何处置动作。")
     else:
-        st.dataframe([{"时间": r.get("at"), "异常": r.get("anomaly_id"),
+        _disp_rows = [{"时间": r.get("at"), "异常": r.get("anomaly_id"),
                        "动作": r.get("action"),
                        "主责": r.get("owner_name") or r.get("owner"),
                        "变更": f"{r.get('status_before')} → {r.get('status_after')}"}
-                      for r in rows], hide_index=True, **STRETCH)
+                      for r in rows]
+        _dh, _dl = _time_query(_disp_rows, "时间", "health_disp")
+        st.caption(f"处置留痕：{len(_dh)} 条（{_dl}）")
+        _render_timed(_dh, "时间", f"{_dl}内没有处置留痕。")
 
     # ④ 访问审计：谁在什么时候看了哪家店。出问题要能答上来。
-    _sec("访问审计", "最近 50 条")
-    alog, aerr = _guard(api.get_access_log, 50)
+    _sec("访问审计", "最近 200 条 · 可按时间查询")
+    alog, aerr = _guard(api.get_access_log, 200)
     if aerr:
         # 店长查看访问审计属于越权，这里只是提示，不该把整页打红
         st.caption(aerr)
@@ -3118,14 +3230,14 @@ def page_health() -> None:
         if not items:
             st.caption("暂无记录。")
         else:
-            st.dataframe(
-                [{"时间": r.get("at"), "身份": r.get("email"),
-                  "来源": r.get("source_label"), "角色": r.get("role"),
-                  "门店": r.get("store_id") or "—", "接口": r.get("path"),
-                  "方法": r.get("method"), "结果": r.get("status")}
-                 for r in items],
-                hide_index=True, **STRETCH,
-                column_config={"结果": st.column_config.NumberColumn("结果", width="small")})
+            _audit_rows = [{"时间": r.get("at"), "身份": r.get("email"),
+                            "来源": r.get("source_label"), "角色": r.get("role"),
+                            "门店": r.get("store_id") or "—", "接口": r.get("path"),
+                            "方法": r.get("method"), "结果": r.get("status")}
+                           for r in items]
+            _ah, _al = _time_query(_audit_rows, "时间", "health_audit")
+            st.caption(f"访问审计：{len(_ah)} 条（{_al}）")
+            _render_timed(_ah, "时间", f"{_al}内没有访问记录。")
 
 
 # ============================================================
