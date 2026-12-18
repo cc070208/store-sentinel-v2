@@ -2713,33 +2713,38 @@ def page_review() -> None:
                (f"待批申请 {len(applies)}", "warn" if applies else "ok"),
                ("可审批" if can_decide else "只读", "info" if can_decide else "mute")])
 
-    _sec("待审经验", "店长提交「误报」并写了理由才会落在这里")
+    _sec("待审经验", "店长「忽略」并写明误报理由后自动生成候选；通过后进入经验检索库")
     if not pend:
-        _empty("没有待审条目", "确认后的经验才会进入追问上下文的检索范围。")
+        _empty("没有待审条目", "店长在异常处置点「忽略」并写清理由，会自动生成候选经验。")
     else:
-        st.dataframe([{"经验编号": p["exp_id"], "内容": p["text"],
-                       "来源": p.get("source"), "创建时间": p.get("created_at")}
+        st.dataframe([{"经验编号": p["exp_id"], "来源异常": p.get("anomaly_id") or "—",
+                       "门店": p.get("store_id") or "—", "候选经验": p["text"],
+                       "提交时间": p.get("created_at")}
                       for p in pend], hide_index=True, **STRETCH)
         c1, c2, c3 = st.columns([2, 1, 1])
         pick = c1.selectbox("选择经验", [p["exp_id"] for p in pend], key="exp_pick",
                             format_func=lambda i: f"#{i} " + next(
                                 (p["text"][:30] for p in pend if p["exp_id"] == i), ""))
-        if c2.button("✅ 通过", key="exp_ok", type="primary", **STRETCH):
+        if c2.button("通过并入库", key="exp_ok", type="primary", **STRETCH,
+                     disabled=not can_decide,
+                     help=None if can_decide else "只有总部可以审核经验"):
             out, perr = _guard(api.submit_human_review, "experience", "approve",
-                               "S01-M01", "", pick)
+                               str(who.get("email") or ""), "", pick)
             if perr:
                 st.error(perr)
             else:
                 st.session_state["flash"] = ("success", out.get("msg", "已通过"))
                 st.rerun()
-        if c3.button("🚫 驳回", key="exp_no", **STRETCH):
+        if c3.button("驳回", key="exp_no", **STRETCH, disabled=not can_decide):
             out, perr = _guard(api.submit_human_review, "experience", "reject",
-                               "S01-M01", "", pick)
+                               str(who.get("email") or ""), "", pick)
             if perr:
                 st.error(perr)
             else:
-                st.session_state["flash"] = ("success", out.get("msg", "已驳回"))
+                st.session_state["flash"] = ("warning", out.get("msg", "已驳回"))
                 st.rerun()
+        if not can_decide:
+            st.caption("你是店长：本店候选经验只读，由总部审核决定是否进入检索库。")
 
     _sec("阈值调整建议", "来自周报，样本 ≥ 5 且误报率 ≥ 30%")
     tips = data.get("threshold_suggestions") or []
