@@ -49,13 +49,18 @@ def _user_cache(ttl: int):
     端刷新变成总部账号）。把身份摘要作为第一个参数带进缓存键即可隔离。
     """
     def deco(fn):
+        fn_key = f"{fn.__module__}.{fn.__qualname__}"
+
         @st.cache_data(ttl=ttl, show_spinner=False)
-        def _cached(uid: str, *args, **kwargs):
+        def _cached(name: str, uid: str, *args, **kwargs):
             return fn(*args, **kwargs)
 
         @wraps(fn)
         def wrapper(*args, **kwargs):
-            return _cached(_cache_identity(), *args, **kwargs)
+            # name + uid 都进缓存键：同一份代码里的 _cached 是同一个函数对象，
+            # 不加 name 会让参数相同的不同接口互相命中（get_anomalies 拿到
+            # get_dashboard_stats 的返回值 → 异常列表变成空）。
+            return _cached(fn_key, _cache_identity(), *args, **kwargs)
 
         return wrapper
     return deco
