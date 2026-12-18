@@ -230,11 +230,35 @@ def current_user(
 
 
 def _visible_stores(user: dict) -> list[str]:
-    ids = _store_ids()
+    """可见门店 = 有历史数据的门店 ∪ dim_store 已建档且启用的门店。
+
+    只用 f_daily_report 反推会让"刚建档、还没传数"的新店对总部不可见，
+    总部就没法在「系统配置 → 阈值参数」里给它设置阈值（2026-12-18）。
+    """
+    ids = set(_store_ids())
+    try:
+        with engine.connect() as conn:
+            ids |= {str(x) for x in conn.execute(text(
+                "SELECT store_id FROM dim_store WHERE COALESCE(active, 1) = 1"
+            )).scalars().all() if x}
+    except Exception:
+        pass
+    ordered = sorted(ids)
     if ROLE_SCOPE.get(user["role"]) == "own":
         own = str(user.get("store_id") or "")
-        return [s for s in ids if s == own]
-    return ids
+        return [s for s in ordered if s == own]
+    return ordered
+
+
+def _store_exists(store_id: str) -> bool:
+    """门店是否已建档（dim_store）或有历史数据。"""
+    s = str(store_id or "").strip()
+    if not s:
+        return False
+    if s in _store_ids():
+        return True
+    dims = _dim_store_ids()
+    return bool(dims and s in dims)
 
 
 def _require_role(user: dict, roles: set[str], what: str) -> None:
@@ -2211,6 +2235,19 @@ def params(store: str | None = None, user: dict = Depends(current_user)) -> dict
                 continue
             overrides.append({"store_id": sid, "param_key": r[1], "param_value": r[2],
                               "unit": r[3], "updated_at": r[4], "updated_by": r[5]})
+    visible_set = set(visible)
+    store_init = []
+    with engine.connect() as conn:
+        _rows = conn.execute(text(
+            "SELECT s.store_id, COALESCE(s.name, ''), "
+            "  (SELECT COUNT(*) FROM dim_param p WHERE p.store_id = s.store_id) "
+            "FROM dim_store s WHERE COALESCE(s.active, 1) = 1 ORDER BY s.store_id")).all()
+        for _sid, _nm, _cnt in _rows:
+            if str(_sid) not in visible_set:
+                continue
+            store_init.append({"store_id": str(_sid), "name": str(_nm or ""),
+                               "rows": int(_cnt or 0), "total": len(PARAM_META),
+                               "initialized": int(_cnt or 0) >= len(PARAM_META)})
     return _clean({
         "store": target,
         "effective": thresholds_for(target),
@@ -2218,6 +2255,7 @@ def params(store: str | None = None, user: dict = Depends(current_user)) -> dict
                  for k, v in PARAM_META.items()},
         "overrides": overrides,
         "stores": visible,
+        "store_init": store_init,
         # 前端据此把输入框置灰：店长只读 + 申请权
         "can_set": user["role"] in THRESHOLD_DECIDERS,
     })
@@ -2271,6 +2309,17 @@ class ParamBulkIn(BaseModel):
     reason: str = Field(default="", max_length=255)
 
 
+class StoreCreateIn(BaseModel):
+    store_id: str = Field(min_length=2, max_length=16)
+    name: str = Field(min_length=1, max_length=32)
+    region: str = Field(default="", max_length=24)
+    thresholds: dict[str, float] = Field(default_factory=dict)
+
+
+class ParamInitIn(BaseModel):
+    store_id: str = Field(default="", max_length=16)
+
+
 @app.post("/api/params/bulk")
 def bulk_param_change(body: ParamBulkIn, db: Session = Depends(get_db),
                       user: dict = Depends(current_user)) -> dict:
@@ -2310,6 +2359,135 @@ def bulk_param_change(body: ParamBulkIn, db: Session = Depends(get_db),
         "ok": True, "updated": len(checked), "store_id": store, "values": checked,
         "msg": f"已应用 {len(checked)} 项配置，立即生效",
     })
+
+
+@app.post("/api/stores")
+def create_store(body: StoreCreateIn, db: Session = Depends(get_db),
+                 user: dict = Depends(current_user)) -> dict:
+    """系统管理员新增门店，并为新店写入一组初始阈值参数。
+
+    建档和初始化一次完成：新店立即可被总部在「系统配置 → 阈值参数」里选中调参，
+    初始值默认取当前全局 DEFAULT（可在表单里先改）。之后总部改的是门店覆盖值。
+    """
+    _require_role(user, SYSADMIN_ROLES, "新增门店")
+    sid = str(body.store_id or "").strip().upper()
+    if not (2 <= len(sid) <= 16) or not all(c.isalnum() or c in "-_" for c in sid):
+        raise HTTPException(status_code=422,
+                            detail="门店编号只能是 2-16 位字母、数字、- 或 _")
+    name = str(body.name or "").strip()[:32]
+    if not name:
+        raise HTTPException(status_code=422, detail="请填写门店名称")
+    region = str(body.region or "").strip()[:24] or None
+    with engine.connect() as conn:
+        if conn.execute(text("SELECT 1 FROM dim_store WHERE store_id=:s"),
+                        {"s": sid}).first():
+            raise HTTPException(status_code=409, detail=f"门店 {sid} 已存在")
+
+    defaults = thresholds_for("DEFAULT")
+    init_vals: dict[str, float] = {}
+    for key, (label, unit, lo, hi) in PARAM_META.items():
+        raw = body.thresholds.get(key)
+        if raw is None:
+            raw = defaults.get(key, DEFAULT_THRESHOLDS.get(key))
+        if raw is None:
+            continue
+        val = float(raw)
+        if not (lo <= val <= hi):
+            raise HTTPException(status_code=422, detail=f"{label} 应在 {lo} ~ {hi} 之间")
+        init_vals[key] = val
+
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with engine.begin() as conn:
+        conn.execute(text(
+            "INSERT INTO dim_store(store_id, name, region, timezone, opened_at, active) "
+            "VALUES(:s, :n, :r, 'Asia/Singapore', :d, 1)"),
+            {"s": sid, "n": name, "r": region, "d": date.today().isoformat()})
+        for key, val in init_vals.items():
+            conn.execute(text(
+                "INSERT OR REPLACE INTO dim_param"
+                "(store_id, param_key, param_value, unit, updated_at, updated_by) "
+                "VALUES(:s, :k, :v, :u, :t, :b)"),
+                {"s": sid, "k": key, "v": float(val), "u": PARAM_META[key][1],
+                 "t": now, "b": user["email"]})
+
+    last = db.scalars(select(Approval).order_by(Approval.version.desc()).limit(1)).first()
+    db.add(Approval(
+        rules=f"{sid}.store_create",
+        note="门店建档并初始化阈值：" + "，".join(
+            f"{PARAM_META[k][0]}={v}" for k, v in init_vals.items()),
+        version=(last.version or 0) + 1 if last else 1, status="approved",
+        submitted_by=user["email"], submitted_at=now, applied_at=now, store_id=sid))
+    db.commit()
+    _clear_attribution_cache()
+    return _clean({
+        "ok": True, "store_id": sid, "name": name, "initialized": len(init_vals),
+        "values": init_vals,
+        "msg": f"门店 {sid}（{name}）已建档并初始化 {len(init_vals)} 项阈值；"
+               f"总部可在「系统配置 → 阈值参数」选择该门店继续调整",
+    })
+
+
+@app.post("/api/params/init")
+def init_store_params(body: ParamInitIn, db: Session = Depends(get_db),
+                      user: dict = Depends(current_user)) -> dict:
+    """系统管理员给门店补齐缺失的阈值参数（按当前全局默认，不覆盖已有项）."""
+    _require_role(user, SYSADMIN_ROLES, "初始化阈值参数")
+    with engine.connect() as conn:
+        stores = [str(r[0]) for r in conn.execute(text(
+            "SELECT store_id FROM dim_store WHERE COALESCE(active, 1) = 1 "
+            "ORDER BY store_id")).all()]
+        sid = str(body.store_id or "").strip().upper()
+        if sid:
+            if sid not in stores:
+                raise HTTPException(status_code=404, detail=f"门店 {sid} 不存在")
+            targets = [sid]
+        else:
+            targets = stores
+        have: dict[str, set[str]] = {}
+        for s_id, k in conn.execute(text(
+                "SELECT store_id, param_key FROM dim_param")).all():
+            have.setdefault(str(s_id), set()).add(str(k))
+
+    defaults = thresholds_for("DEFAULT")
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    per_store: list[dict] = []
+    inserted_total = 0
+    with engine.begin() as conn:
+        for s_id in targets:
+            done = have.get(s_id, set())
+            n = 0
+            for key in PARAM_META:
+                if key in done:
+                    continue
+                val = defaults.get(key, DEFAULT_THRESHOLDS.get(key))
+                if val is None:
+                    continue
+                conn.execute(text(
+                    "INSERT OR IGNORE INTO dim_param"
+                    "(store_id, param_key, param_value, unit, updated_at, updated_by) "
+                    "VALUES(:s, :k, :v, :u, :t, :b)"),
+                    {"s": s_id, "k": key, "v": float(val), "u": PARAM_META[key][1],
+                     "t": now, "b": user["email"]})
+                n += 1
+            if n:
+                per_store.append({"store_id": s_id, "inserted": n})
+                inserted_total += n
+
+    if inserted_total:
+        last = db.scalars(select(Approval).order_by(Approval.version.desc()).limit(1)).first()
+        db.add(Approval(
+            rules=f"{sid or 'ALL'}.params_init",
+            note="补齐缺失阈值参数：" + "，".join(
+                f'{x["store_id"]}+{x["inserted"]}' for x in per_store),
+            version=(last.version or 0) + 1 if last else 1, status="approved",
+            submitted_by=user["email"], submitted_at=now, applied_at=now,
+            store_id=sid or "DEFAULT"))
+        db.commit()
+        _clear_attribution_cache()
+    msg = (f"已补齐 {inserted_total} 项阈值参数（不覆盖已有配置）" if inserted_total
+           else "所选门店阈值已齐全，无需补齐")
+    return _clean({"ok": True, "inserted": inserted_total,
+                   "stores": per_store, "msg": msg})
 
 
 # ------------------------------------------------------------
@@ -3735,12 +3913,12 @@ def _validate_user_payload(email: str, role: str, store_id: str | None,
     if r == "store_manager":
         if not sid:
             raise HTTPException(status_code=422, detail="店长必须绑定一家门店")
-        if sid not in _store_ids():
+        if not _store_exists(sid):
             raise HTTPException(status_code=422, detail=f"门店 {sid} 不存在")
     elif r in ("sysadmin", "auditor", "hq", "general_manager"):
         # 这些角色默认跨店，store_id 忽略
         sid = None
-    elif need_store and sid and sid not in _store_ids():
+    elif need_store and sid and not _store_exists(sid):
         raise HTTPException(status_code=422, detail=f"门店 {sid} 不存在")
     return em, sid
 
@@ -3752,8 +3930,14 @@ def list_users(user: dict = Depends(current_user)) -> dict:
         rows = [dict(r._mapping) for r in conn.execute(text(
             "SELECT email, name, role, store_id, active FROM dim_employee "
             "ORDER BY role, email"))]
+    with engine.connect() as conn:
+        stores = [{"store_id": str(r[0]), "name": str(r[1] or ""),
+                   "active": int(r[2]) if r[2] is not None else 1}
+                  for r in conn.execute(text(
+                      "SELECT store_id, name, active FROM dim_store ORDER BY store_id"))]
     return {"items": [_user_public(r) for r in rows],
-            "roles": [{"code": k, "label": v} for k, v in ROLE_LABEL.items()]}
+            "roles": [{"code": k, "label": v} for k, v in ROLE_LABEL.items()],
+            "stores": stores}
 
 
 @app.post("/api/users")

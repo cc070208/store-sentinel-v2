@@ -3163,7 +3163,10 @@ def page_users() -> None:
     } for x in items], hide_index=True, **STRETCH)
 
     _sec("新增账号", "店长必须选门店；其他角色默认全部门店。初始密码至少 8 位")
-    stores_all = list(who.get("stores") or [])
+    _store_rows = data.get("stores") or []
+    stores_all = [x["store_id"] for x in _store_rows if int(x.get("active") or 0)] \
+        or list(who.get("stores") or [])
+    _store_names = {x["store_id"]: x.get("name") or "" for x in _store_rows}
     with st.form("user_create", clear_on_submit=False):
         c1, c2, c3 = st.columns([2, 1.6, 1.4])
         em = c1.text_input("邮箱（账号）", placeholder="s04@local")
@@ -3171,7 +3174,10 @@ def page_users() -> None:
         role = c3.selectbox("角色", list(role_map) or ["store_manager"],
                             format_func=lambda c: role_map.get(c, c), key="nu_role")
         c4, c5 = st.columns([1.4, 1.6])
-        sid = c4.selectbox("门店（店长必选）", ["—"] + stores_all, key="nu_store")
+        sid = c4.selectbox(
+            "门店（店长必选）", ["—"] + stores_all, key="nu_store",
+            format_func=lambda x: x if x == "—" else (
+                f'{x} · {_store_names.get(x, "")}' if _store_names.get(x) else x))
         pwd = c5.text_input("初始密码（至少 8 位）", type="password", key="nu_pwd")
         if st.form_submit_button("新增账号", type="primary", **STRETCH):
             out, e = _write_guard(api.create_user, em.strip(), nm.strip(),
@@ -3245,6 +3251,77 @@ def page_settings() -> None:
     # ---- ① 阈值：总部主动调参（整页一次保存）；店长只读+申请 ----
     with t1:
         can_set = bool(pdata.get("can_set"))
+        if _role_name == "sysadmin":
+            # 门店建档 + 阈值初始化（仅系统管理员）：新店建档时就写入初始阈值，
+            # 建完立刻能被总部在阈值参数里选中调参；已有门店可补齐缺失项。
+            _sec("门店建档与阈值初始化", "新增门店时同时写入初始阈值；已有门店可补齐缺失项（不覆盖已有配置）")
+            _defp, _de = _guard(api.get_params, "DEFAULT")
+            _def_eff = ((_defp or {}).get("effective") or {})
+            _pmeta = (pdata.get("meta") or {})
+            with st.form("store_create_form", clear_on_submit=True):
+                c1, c2, c3 = st.columns([1.1, 1.6, 1.1])
+                _ns_id = c1.text_input("门店编号 *", placeholder="如 S10", key="ns_store_id")
+                _ns_name = c2.text_input("门店名称 *", placeholder="如 S10 旗舰店", key="ns_store_name")
+                _ns_region = c3.text_input("区域（选填）", placeholder="如 华东", key="ns_store_region")
+                st.caption("初始阈值：已按当前全局默认预填，可直接修改；保存后作为该店独立配置，总部可继续调整。")
+                _init_vals: dict[str, float] = {}
+                _icols = st.columns(3)
+                for _i, (_k, _m) in enumerate(_pmeta.items()):
+                    with _icols[_i % 3]:
+                        _lo, _hi = float(_m["min"]), float(_m["max"])
+                        _cur = float(_def_eff.get(_k, _lo))
+                        _step = 0.0001 if _hi <= 0.5 else 0.1
+                        _fmt = "%.4f" if _hi <= 0.5 else ("%.0f" if _hi >= 50 else "%.2f")
+                        _init_vals[_k] = st.number_input(
+                            f'{_m["label"]}（{_m["unit"] or "值"}）', min_value=_lo, max_value=_hi,
+                            value=_cur, step=_step, format=_fmt, key=f"ns_thr_{_k}")
+                if st.form_submit_button("新增门店并初始化阈值", type="primary", **STRETCH):
+                    out, e = _write_guard(api.create_store, _ns_id.strip(), _ns_name.strip(),
+                                          _ns_region.strip(), _init_vals)
+                    if e:
+                        st.error(e)
+                    else:
+                        st.session_state["flash"] = ("success", out.get("msg") or "已新增门店")
+                        st.rerun()
+
+            _sq = pdata.get("store_init") or []
+            if _sq:
+                st.markdown("**各门店阈值初始化状态**")
+                st.dataframe([{
+                    "门店": x["store_id"], "名称": x.get("name") or "—",
+                    "已配置参数": f'{x["rows"]}/{x["total"]}',
+                    "状态": ("已初始化" if x.get("initialized")
+                            else ("部分配置" if x["rows"] else "未初始化")),
+                } for x in _sq], hide_index=True, **STRETCH)
+                _need_init = [x for x in _sq if not x.get("initialized")]
+                if _need_init:
+                    _pick_opts = [x["store_id"] for x in _need_init]
+                    _pick_init = st.selectbox(
+                        "选择要补齐缺失项的门店", _pick_opts, key="init_store_pick",
+                        format_func=lambda sid: next(
+                            (f'{x["store_id"]} · {x.get("name") or "—"}（已配 {x["rows"]}/{x["total"]}）'
+                             for x in _need_init if x["store_id"] == sid), sid))
+                    _ic1, _ic2 = st.columns(2)
+                    if _ic1.button("补齐该店缺失阈值", key="init_one_btn", **STRETCH):
+                        out, e = _write_guard(api.init_store_params, _pick_init)
+                        if e:
+                            st.error(e)
+                        else:
+                            st.session_state["flash"] = ("success", out.get("msg") or "已补齐")
+                            st.rerun()
+                    if _ic2.button("补齐全部门店缺失项", key="init_all_btn", **STRETCH):
+                        out, e = _write_guard(api.init_store_params, "")
+                        if e:
+                            st.error(e)
+                        else:
+                            st.session_state["flash"] = ("success", out.get("msg") or "已补齐")
+                            st.rerun()
+                else:
+                    st.caption("所有启用门店均已初始化 7 项阈值参数。")
+            st.caption("初始化只补缺失项，不覆盖门店已有配置；新店建档后，总部可在本页「选择配置的门店」"
+                       "里选中该店继续调整阈值。")
+            st.divider()
+
         if can_set:
             st.caption("这里是总部的**主动调参**面板：选门店 → 改参数 → 一次保存立即生效。"
                        "店长提交的申请请到「人审与审批」处理。")
